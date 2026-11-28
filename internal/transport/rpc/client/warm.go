@@ -33,13 +33,32 @@ const (
 // connection that went idle because it was unused for that long is left idle
 // as configured; the next checkout reconnects it.
 func (w *ConnWrapper) startKeepWarm(idleTimeout time.Duration) {
-	if w == nil || w.ClientConn == nil || w.stopWarm != nil {
+	if w == nil || w.ClientConn == nil {
+		return
+	}
+	w.warmMu.Lock()
+	if w.stopWarm != nil {
+		w.warmMu.Unlock()
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w.stopWarm = cancel
+	w.warmMu.Unlock()
 	w.touch()
 	go w.keepWarm(ctx, idleTimeout)
+}
+
+func (w *ConnWrapper) stopKeepWarm() {
+	if w == nil {
+		return
+	}
+	w.warmMu.Lock()
+	cancel := w.stopWarm
+	w.stopWarm = nil
+	w.warmMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (w *ConnWrapper) keepWarm(ctx context.Context, idleTimeout time.Duration) {

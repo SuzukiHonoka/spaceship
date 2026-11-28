@@ -127,6 +127,14 @@ func (c *Client) Admit(ctx context.Context) (transport.AdmittedSession, error) {
 	}
 
 	sessionCtx, cancel := context.WithCancel(ctx)
+	var (
+		admitStart time.Time
+		admitGen   uint64
+	)
+	if c.wrapper != nil && c.wrapper.tracker != nil {
+		admitGen = c.wrapper.tracker.gen.Load()
+		admitStart = c.wrapper.tracker.now()
+	}
 	stream, err := c.ProxyClient.Proxy(sessionCtx)
 	if err != nil {
 		cancel()
@@ -140,6 +148,9 @@ func (c *Client) Admit(ctx context.Context) (transport.AdmittedSession, error) {
 	headerCh := make(chan admitHeader, 1)
 	go func() {
 		md, headerErr := stream.Header()
+		if headerErr == nil && md != nil && admitGen != 0 && c.wrapper != nil && c.wrapper.tracker != nil {
+			c.wrapper.tracker.observeAdmissionHeader(admitGen, md, c.wrapper.tracker.now().Sub(admitStart))
+		}
 		headerCh <- admitHeader{admitted: headerErr == nil && md != nil, err: headerErr}
 	}()
 
@@ -156,7 +167,11 @@ func (c *Client) Admit(ctx context.Context) (transport.AdmittedSession, error) {
 			return nil, context.Cause(ctx)
 		}
 		c.finishAdmitWait(cancel, headerCh)
-		markEarlyAdmitLegacy(epoch, observed)
+		// Do not poison server-wide early admission when the timeout happened
+		// on a single connection that is already degraded or draining.
+		if !c.wrapper.isSuspectedDegraded() {
+			markEarlyAdmitLegacy(epoch, observed)
+		}
 		return nil, ErrEarlyAdmitUnavailable
 	case header := <-headerCh:
 		if header.admitted {

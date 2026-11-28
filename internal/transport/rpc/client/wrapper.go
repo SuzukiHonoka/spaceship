@@ -19,11 +19,17 @@ import (
 
 // ConnectionDetail holds individual connection information for web display
 type ConnectionDetail struct {
-	ID                int    `json:"id"`
-	Load              uint32 `json:"load"`
-	Status            string `json:"status"`             // active/idle based on load
-	ConnectivityState string `json:"connectivity_state"` // gRPC connectivity state
-	HealthStatus      string `json:"health_status"`      // derived health status
+	ID                int     `json:"id"`
+	Load              uint32  `json:"load"`
+	Status            string  `json:"status"`             // active/idle based on load
+	ConnectivityState string  `json:"connectivity_state"` // gRPC connectivity state
+	HealthStatus      string  `json:"health_status"`      // derived health status
+	AgeSeconds        int64   `json:"age_seconds,omitempty"`
+	BytesTx           uint64  `json:"bytes_tx,omitempty"`
+	BytesRx           uint64  `json:"bytes_rx,omitempty"`
+	RTTMs             float64 `json:"rtt_ms,omitempty"`
+	RetransRate       float64 `json:"retrans_rate,omitempty"`
+	Draining          bool    `json:"draining,omitempty"`
 }
 
 type ConnWrapper struct {
@@ -40,8 +46,31 @@ type ConnWrapper struct {
 	// connection is not idle. Checkouts and releases that leave it in use
 	// never read the clock.
 	lastActive atomic.Int64
-	// stopWarm ends the keep-warm loop. Set before publication.
-	stopWarm     context.CancelFunc
+
+	// warmMu guards stopWarm so graceful draining can stop keepWarm before Close.
+	warmMu   sync.Mutex
+	stopWarm context.CancelFunc
+
+	// tracker observes the active underlying TCP socket (bytes, write stall,
+	// TCP_INFO) and Proxy admission header RTT for this wrapper.
+	tracker *connTracker
+
+	// draining marks a wrapper that has been swapped out of the active pool and
+	// is waiting for in-flight streams to finish before closing.
+	draining  atomic.Bool
+	onDrained func(*ConnWrapper) // set before publication when adopted by ConnQueue
+
+	// Proactive jittered rotation targets assigned on pool adoption.
+	maxAge   time.Duration
+	maxBytes uint64
+
+	// Health telemetry cached by the monitor loop for stats and admission checks.
+	degradedStrikes atomic.Int32
+	lastRetransBits atomic.Uint64 // math.Float64bits(rate)
+
+	closeOnce sync.Once
+	closeErr  error
+
 	cachedClient atomic.Pointer[cachedDynamicClient]
 }
 
@@ -93,6 +122,10 @@ func (r *wrapperRelease) call() error {
 }
 
 func NewConnWrapper(p *Params) (*ConnWrapper, error) {
+	return newConnWrapper(p, false)
+}
+
+func newConnWrapper(p *Params, freshTLS bool) (*ConnWrapper, error) {
 	if p == nil {
 		return nil, fmt.Errorf("rpc client: nil connection parameters")
 	}
@@ -100,12 +133,24 @@ func NewConnWrapper(p *Params) (*ConnWrapper, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := grpc.NewClient(target, p.Opts...)
+
+	tracker := newConnTracker()
+	opts := make([]grpc.DialOption, 0, len(p.Opts)+2)
+	opts = append(opts, p.Opts...)
+	if p.Dialer != nil {
+		opts = append(opts, grpc.WithContextDialer(tracker.wrapDialer(p.Dialer)))
+	}
+	if p.CredentialsFactory != nil {
+		opts = append(opts, grpc.WithTransportCredentials(p.CredentialsFactory(freshTLS)))
+	}
+
+	conn, err := grpc.NewClient(target, opts...)
 	if err != nil {
 		return nil, err
 	}
 	wrapper := &ConnWrapper{
 		ClientConn: conn,
+		tracker:    tracker,
 		// ID will be set by the queue when adding to pool
 	}
 	return wrapper, nil
@@ -138,6 +183,13 @@ func (w *ConnWrapper) touch() {
 	w.lastActive.Store(time.Now().UnixNano())
 }
 
+func (w *ConnWrapper) isSuspectedDegraded() bool {
+	if w == nil {
+		return false
+	}
+	return w.draining.Load() || w.degradedStrikes.Load() > 0
+}
+
 func (w *ConnWrapper) Done() error {
 	for {
 		current := w.InUse.Load()
@@ -147,6 +199,9 @@ func (w *ConnWrapper) Done() error {
 		if w.InUse.CompareAndSwap(current, current-1) {
 			if current == 1 {
 				w.touch()
+				if w.draining.Load() && w.onDrained != nil {
+					w.onDrained(w)
+				}
 			}
 			return nil
 		}
@@ -166,13 +221,23 @@ func (w *ConnWrapper) getState() connectivity.State {
 }
 
 func (w *ConnWrapper) Close() error {
-	if w.stopWarm != nil {
-		w.stopWarm()
+	if w == nil {
+		return nil
 	}
-	if w.ClientConn != nil {
-		return w.ClientConn.Close()
+	w.closeOnce.Do(func() {
+		w.stopKeepWarm()
+		if w.ClientConn != nil {
+			w.closeErr = w.ClientConn.Close()
+		}
+	})
+	return w.closeErr
+}
+
+func (w *ConnWrapper) snapshot() tcpSnapshot {
+	if w == nil || w.tracker == nil {
+		return tcpSnapshot{}
 	}
-	return nil
+	return w.tracker.snapshot()
 }
 
 type ConnWrappers []*ConnWrapper
@@ -204,7 +269,7 @@ func pickTier(state connectivity.State) int {
 func (w ConnWrappers) pick(limit uint32) *ConnWrapper {
 	p := picker{limit: limit}
 	for _, c := range w {
-		if c != nil {
+		if c != nil && !c.draining.Load() {
 			p.consider(c, c.getState(), c.InUse.Load())
 		}
 	}
@@ -238,6 +303,9 @@ type pickChoice struct {
 }
 
 func (p *picker) consider(conn *ConnWrapper, state connectivity.State, load uint32) {
+	if conn != nil && conn.draining.Load() {
+		return
+	}
 	tier := pickTier(state)
 	if tier < 0 {
 		return
@@ -337,16 +405,36 @@ func (w ConnWrappers) GetConnectionDetails() []ConnectionDetail {
 		grpcState := wrapper.getState()
 		connectivityState := grpcStateToString(grpcState)
 
-		// Derive health status from gRPC state and load
+		// Derive health status from gRPC state, degradation state, and load
 		healthStatus := deriveHealthStatus(grpcState, load)
+		draining := wrapper.draining.Load()
+		if draining {
+			healthStatus = "draining"
+		} else if grpcState == connectivity.Ready && wrapper.degradedStrikes.Load() > 0 {
+			healthStatus = "degraded"
+		}
 
-		details = append(details, ConnectionDetail{
+		detail := ConnectionDetail{
 			ID:                wrapper.ID,
 			Load:              load,
 			Status:            status,
 			ConnectivityState: connectivityState,
 			HealthStatus:      healthStatus,
-		})
+			Draining:          draining,
+		}
+		if snap := wrapper.snapshot(); snap.Connected {
+			detail.AgeSeconds = int64(snap.Age / time.Second)
+			detail.BytesTx = snap.BytesTx
+			detail.BytesRx = snap.BytesRx
+			if rtt := effectiveSnapshotRTT(snap); rtt > 0 {
+				detail.RTTMs = math.Round(float64(rtt)/float64(time.Millisecond)*100) / 100
+			}
+			if rate := math.Float64frombits(wrapper.lastRetransBits.Load()); rate > 0 {
+				detail.RetransRate = math.Round(rate*10000) / 10000
+			}
+		}
+
+		details = append(details, detail)
 	}
 	return details
 }

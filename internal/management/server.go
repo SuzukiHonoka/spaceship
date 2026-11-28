@@ -36,6 +36,7 @@ type StatsResponse struct {
 	PoolTotal     int                          `json:"pool_total"`
 	PoolActive    int                          `json:"pool_active"`
 	PoolLoad      uint32                       `json:"pool_load"`
+	PoolDraining  int                          `json:"pool_draining,omitempty"`
 	Connections   []rpcClient.ConnectionDetail `json:"connections"`
 	DNSExchange   rpcServer.DNSExchangeStats   `json:"dns_exchange"`
 	ProxySessions rpcServer.ProxySessionStats  `json:"proxy_sessions"`
@@ -156,6 +157,7 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 		PoolTotal:     total,
 		PoolActive:    active,
 		PoolLoad:      load,
+		PoolDraining:  rpcClient.GetDrainingCount(),
 		Connections:   details,
 		DNSExchange:   rpcServer.DNSExchangeStatistics(),
 		ProxySessions: rpcServer.ProxySessionStatistics(),

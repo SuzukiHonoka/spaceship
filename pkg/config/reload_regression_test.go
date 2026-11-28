@@ -9,6 +9,7 @@ import (
 	"github.com/SuzukiHonoka/spaceship/v2/internal/socks"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
+	rpcClient "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
 )
 
 func TestFailedApplyPreservesUDPAndRPCPolicy(t *testing.T) {
@@ -120,5 +121,69 @@ func TestApplyReloadResetsOmittedBufferPathAndIdleTimeout(t *testing.T) {
 	}
 	if got := transport.GetIdleTimeout(); got != transport.DefaultIdleTimeout {
 		t.Fatalf("reloaded idle_timeout = %v, want default %v", got, transport.DefaultIdleTimeout)
+	}
+}
+
+func TestApplyValidatesAndReloadsPoolPolicy(t *testing.T) {
+	oldPolicy := rpcClient.GetPoolPolicy()
+	t.Cleanup(func() {
+		rpcClient.SetPoolPolicy(oldPolicy)
+	})
+
+	// Reject server role and invalid negative limits without mutating live policy.
+	for _, raw := range []string{
+		`{"role":"server","listen":"127.0.0.1:0","users":[{"uuid":"u"}],"pool":{"max_conn_age":60}}`,
+		`{"role":"client","uuid":"valid","pool":{"max_conn_age":-1}}`,
+		`{"role":"client","uuid":"valid","pool":{"max_conn_bytes_mib":-5}}`,
+		`{"role":"client","uuid":"valid","pool":{"max_conn_bytes_mib":9000000000000}}`,
+		`{"role":"client","uuid":"valid","pool":{"drain_timeout":-1}}`,
+	} {
+		cfg, err := NewFromString(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.Apply(); err == nil {
+			t.Fatalf("invalid pool config accepted: %s", raw)
+		}
+	}
+
+	// Valid custom policy applies cleanly.
+	custom, err := NewFromString(`{
+		"role":"client",
+		"log":"skip",
+		"uuid":"00000000-0000-0000-0000-000000000001",
+		"pool":{
+			"disable_degradation_detection":true,
+			"max_conn_age":900,
+			"max_conn_bytes_mib":256,
+			"drain_timeout":45
+		}
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := custom.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	got := rpcClient.GetPoolPolicy()
+	if !got.DisableDegradationDetection || got.MaxConnAge != 900*time.Second ||
+		got.MaxConnBytes != 256*1024*1024 || got.DrainTimeout != 45*time.Second {
+		t.Fatalf("unexpected applied pool policy: %+v", got)
+	}
+
+	// Reloading without "pool" resets back to zero (built-in defaults).
+	reloaded, err := NewFromString(`{
+		"role":"client",
+		"log":"skip",
+		"uuid":"00000000-0000-0000-0000-000000000001"
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if got := rpcClient.GetPoolPolicy(); got != (rpcClient.PoolPolicy{}) {
+		t.Fatalf("reloaded pool policy = %+v, want zero defaults", got)
 	}
 }

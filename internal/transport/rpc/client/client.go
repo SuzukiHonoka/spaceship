@@ -30,14 +30,32 @@ import (
 const TransportName = "rpc"
 
 var (
-	clientMu sync.Mutex
-	uuidPtr  atomic.Pointer[string]
-	queuePtr atomic.Pointer[ConnQueue]
+	clientMu     sync.Mutex
+	uuidPtr      atomic.Pointer[string]
+	queuePtr     atomic.Pointer[ConnQueue]
+	poolPolicy   atomic.Pointer[PoolPolicy]
 )
 
 type Client struct {
 	proto.ProxyClient
 	DoneFunc func() error
+	wrapper  *ConnWrapper
+}
+
+// SetPoolPolicy installs the process-wide gRPC pool health and rotation policy
+// used by subsequent Init calls.
+func SetPoolPolicy(policy PoolPolicy) {
+	p := policy
+	poolPolicy.Store(&p)
+}
+
+// GetPoolPolicy returns the configured pool policy, or the zero value (defaults)
+// when none has been installed.
+func GetPoolPolicy() PoolPolicy {
+	if p := poolPolicy.Load(); p != nil {
+		return *p
+	}
+	return PoolPolicy{}
 }
 
 // Compile-time guarantee that the proxy transport can carry UDP. router's
@@ -61,9 +79,23 @@ func getQueue() *ConnQueue {
 	return queuePtr.Load()
 }
 
-func setupGrpcCredential(tls bool, hostName, tlsFingerprint string, customCA ...string) (credentials.TransportCredentials, error) {
-	if !tls {
-		return insecure.NewCredentials(), nil
+func setupGrpcCredential(tlsEnabled bool, hostName, tlsFingerprint string, customCA ...string) (credentials.TransportCredentials, error) {
+	factory, err := newCredentialFactory(tlsEnabled, hostName, tlsFingerprint, customCA...)
+	if err != nil {
+		return nil, err
+	}
+	return factory(false), nil
+}
+
+// newCredentialFactory parses the TLS/uTLS configuration and loads CA bundles
+// once, returning a per-wrapper credential builder. When fresh is true, TLS
+// session ticket caching is disabled so a replacement TCP connection performs a
+// clean full handshake that stateful DPI cannot correlate to a prior 5-tuple.
+func newCredentialFactory(tlsEnabled bool, hostName, tlsFingerprint string, customCA ...string) (func(fresh bool) credentials.TransportCredentials, error) {
+	if !tlsEnabled {
+		return func(bool) credentials.TransportCredentials {
+			return insecure.NewCredentials()
+		}, nil
 	}
 
 	spec, err := parseTLSFingerprintSpec(tlsFingerprint)
@@ -86,15 +118,28 @@ func setupGrpcCredential(tls bool, hostName, tlsFingerprint string, customCA ...
 	}
 
 	if spec.useUTLS {
-		utlsConfig := buildClientUTLSConfig(pool, hostName)
-		return newUTLSCredentials(utlsConfig, spec), nil
+		sharedCache := utls.NewLRUClientSessionCache(128)
+		return func(fresh bool) credentials.TransportCredentials {
+			cfg := buildClientUTLSConfig(pool, hostName)
+			if fresh {
+				cfg.ClientSessionCache = nil
+			} else {
+				cfg.ClientSessionCache = sharedCache
+			}
+			return newUTLSCredentials(cfg, spec)
+		}, nil
 	}
 
-	tlsConfig, err := buildClientTLSConfig(pool, hostName)
-	if err != nil {
-		return nil, fmt.Errorf("build client tls config failed: %w", err)
-	}
-	return credentials.NewTLS(tlsConfig), nil
+	sharedCache := tls.NewLRUClientSessionCache(128)
+	return func(fresh bool) credentials.TransportCredentials {
+		cfg, _ := buildClientTLSConfig(pool, hostName)
+		if fresh {
+			cfg.ClientSessionCache = nil
+		} else {
+			cfg.ClientSessionCache = sharedCache
+		}
+		return credentials.NewTLS(cfg)
+	}, nil
 }
 
 func loadCertificateAuthorities(pool *x509.CertPool, customCAList []string) error {
@@ -143,19 +188,21 @@ func Init(server, hostName string, tls bool, mux uint8, cas []string, tlsFingerp
 	if len(tlsFingerprint) > 0 {
 		fp = tlsFingerprint[0]
 	}
-	credential, err := setupGrpcCredential(tls, hostName, fp, cas...)
+	credsFactory, err := newCredentialFactory(tls, hostName, fp, cas...)
 	if err != nil {
 		return fmt.Errorf("setup grpc credential failed: %w", err)
 	}
 
 	idleTimeout := transport.GetIdleTimeout()
 	params := NewParams(server, append(rpc.DialOptions(),
-		grpc.WithTransportCredentials(credential),
 		grpc.WithIdleTimeout(idleTimeout),
 		grpc.WithUnaryInterceptor(rpc.UnaryClientAuthInterceptor(getUUID)),
 		grpc.WithStreamInterceptor(rpc.StreamClientAuthInterceptor(getUUID)),
 	)...)
+	params.Dialer = rpc.DialContext
+	params.CredentialsFactory = credsFactory
 	params.IdleTimeout = idleTimeout
+	params.Policy = GetPoolPolicy()
 	q := NewConnQueue(int(mux), params)
 	if err := q.Init(); err != nil {
 		return err
@@ -220,6 +267,16 @@ func GetConnectionDetails() []ConnectionDetail {
 	return q.GetConnectionDetails()
 }
 
+// GetDrainingCount returns the number of rotated connections still waiting for
+// in-flight streams to complete before closing.
+func GetDrainingCount() int {
+	q := getQueue()
+	if q == nil {
+		return 0
+	}
+	return q.GetDrainingCount()
+}
+
 // Example usage and explanation of connection status display:
 // If you have 8 gRPC connections to server, and they are being used by external clients:
 // - Connection 1 has 10 external clients using it
@@ -239,11 +296,11 @@ func New() (*Client, error) {
 	if q == nil {
 		return nil, fmt.Errorf("connection pool not initialized")
 	}
-	client, doneFunc, err := q.GetClient()
+	conn, doneFunc, err := q.GetConn()
 	if err != nil {
 		return nil, err
 	}
-	return &Client{ProxyClient: client, DoneFunc: doneFunc}, nil
+	return &Client{ProxyClient: conn.proxyClient(), DoneFunc: doneFunc, wrapper: conn}, nil
 }
 
 func (c *Client) String() string {
@@ -316,10 +373,35 @@ func (c *Client) Proxy(ctx context.Context, addr string, localAddr chan<- string
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// rcp client stream
+	var (
+		probeActive bool
+		probeGen    uint64
+		probeStart  time.Time
+		tracker     *connTracker
+	)
+	if c.wrapper != nil && c.wrapper.tracker != nil {
+		tracker = c.wrapper.tracker
+		probeGen, probeStart, probeActive = tracker.tryStartHeaderProbe(50 * time.Millisecond)
+	}
+
+	// rpc client stream
 	stream, err := c.ProxyClient.Proxy(sessionCtx)
 	if err != nil {
+		if probeActive {
+			tracker.finishHeaderProbe()
+		}
 		return err
+	}
+	if probeActive {
+		// Observe the server's pre-dial admission header asynchronously (at most
+		// one in-flight probe per connection) so data-plane Send/Recv pays zero
+		// per-message stats.Handler overhead.
+		go func() {
+			defer tracker.finishHeaderProbe()
+			if md, hErr := stream.Header(); hErr == nil && md != nil {
+				tracker.observeAdmissionHeader(probeGen, md, tracker.now().Sub(probeStart))
+			}
+		}()
 	}
 	return c.proxyStream(sessionCtx, cancel, stream, addr, localAddr, w, r)
 }

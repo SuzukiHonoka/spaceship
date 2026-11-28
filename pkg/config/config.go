@@ -67,7 +67,10 @@ func (c *MixedConfig) BypassMarkRequired() bool {
 	return c.redirectMarkRequired || c.tunMarkRequired
 }
 
-const maxIdleTimeoutSeconds = int64(1<<63-1) / int64(time.Second)
+const (
+	maxIdleTimeoutSeconds = int64(1<<63-1) / int64(time.Second)
+	maxPoolConnBytesMiB   = int64(1<<63-1) / (1024 * 1024)
+)
 
 // Apply mutates process-wide policy. Serialize writers, including rollback.
 var applyMu sync.Mutex
@@ -408,6 +411,28 @@ func (c *MixedConfig) Apply() error {
 		}
 	}
 
+	var poolPolicy rpcClient.PoolPolicy
+	if c.Pool != nil {
+		if c.Role != RoleClient {
+			return errors.New("pool is only valid for the client role")
+		}
+		if c.Pool.MaxConnAge < 0 || int64(c.Pool.MaxConnAge) > maxIdleTimeoutSeconds {
+			return fmt.Errorf("pool.max_conn_age is out of range: %d", c.Pool.MaxConnAge)
+		}
+		if c.Pool.MaxConnBytesMiB < 0 || int64(c.Pool.MaxConnBytesMiB) > maxPoolConnBytesMiB {
+			return fmt.Errorf("pool.max_conn_bytes_mib is out of range: %d", c.Pool.MaxConnBytesMiB)
+		}
+		if c.Pool.DrainTimeout < 0 || int64(c.Pool.DrainTimeout) > maxIdleTimeoutSeconds {
+			return fmt.Errorf("pool.drain_timeout is out of range: %d", c.Pool.DrainTimeout)
+		}
+		poolPolicy = rpcClient.PoolPolicy{
+			DisableDegradationDetection: c.Pool.DisableDegradationDetection,
+			MaxConnAge:                  time.Duration(c.Pool.MaxConnAge) * time.Second,
+			MaxConnBytes:                uint64(c.Pool.MaxConnBytesMiB) * 1024 * 1024,
+			DrainTimeout:                time.Duration(c.Pool.DrainTimeout) * time.Second,
+		}
+	}
+
 	// Forward proxy. Apply this unconditionally so a later Apply that drops the
 	// setting does not retain a stale process-global dialer from the old config.
 	var forwardDialer proxy.Dialer
@@ -460,6 +485,7 @@ func (c *MixedConfig) Apply() error {
 	rpc.SetServiceName(c.Path)
 	if c.Role == RoleClient {
 		rpcClient.SetUUID(c.UUID)
+		rpcClient.SetPoolPolicy(poolPolicy)
 	}
 
 	// Activate the prepared dialer only after route installation succeeds. A

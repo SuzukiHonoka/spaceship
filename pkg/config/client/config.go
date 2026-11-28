@@ -36,6 +36,29 @@ type Client struct {
 	// UDP enabled with built-in defaults.
 	UDP   *UDP   `json:"udp,omitempty"`
 	SOCKS *SOCKS `json:"socks,omitempty"`
+	// Pool configures gRPC connection health detection and proactive rotation.
+	// Omit the section to keep reactive degradation detection enabled with
+	// built-in defaults and proactive age/volume rotation disabled.
+	Pool *Pool `json:"pool,omitempty"`
+}
+
+// Pool configures client gRPC connection health monitoring and graceful
+// drain-and-replace rotation against ISP throttling and stateful DPI.
+// Zero-valued numeric fields select safe built-in defaults.
+type Pool struct {
+	// DisableDegradationDetection turns off reactive TCP degradation detection
+	// and automatic drain-and-replace.
+	DisableDegradationDetection bool `json:"disable_degradation_detection,omitempty"`
+	// MaxConnAge enables proactive drain-and-replace once a TCP connection
+	// exceeds this lifetime in seconds (jittered ±20%). Zero disables it.
+	MaxConnAge int `json:"max_conn_age,omitempty"`
+	// MaxConnBytesMiB enables proactive drain-and-replace once a TCP connection
+	// transfers this many MiB (Tx+Rx, jittered ±20%). Zero disables it.
+	MaxConnBytesMiB int `json:"max_conn_bytes_mib,omitempty"`
+	// DrainTimeout bounds how many seconds a degraded draining connection waits
+	// for active streams to finish before forced close. Zero selects the
+	// default (60s).
+	DrainTimeout int `json:"drain_timeout,omitempty"`
 }
 
 // SOCKS bounds accepted sessions and the greeting/authentication/request phase.

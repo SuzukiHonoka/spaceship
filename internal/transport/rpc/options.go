@@ -137,14 +137,18 @@ func BufferPool() mem.BufferPool {
 	return mem.DefaultBufferPool()
 }
 
-// dialContext dials the control connection to the spaceship server.
+// DialContext dials the control connection to the spaceship server.
 //
 // This deliberately uses "tcp" rather than transport.DialNetwork: the ipv6
 // setting governs egress to proxied destinations, not how we reach our own
 // server. Forcing IPv4 here would break a v6-only server endpoint for an
 // operator who merely wanted IPv6 destinations blocked.
-func dialContext(ctx context.Context, addr string) (net.Conn, error) {
+func DialContext(ctx context.Context, addr string) (net.Conn, error) {
 	return transport.NewOutboundDialer(GeneralTimeout).DialContext(ctx, "tcp", addr)
+}
+
+func dialContext(ctx context.Context, addr string) (net.Conn, error) {
+	return DialContext(ctx, addr)
 }
 
 // clientKeepaliveParams and serverKeepaliveParams are separate functions purely
