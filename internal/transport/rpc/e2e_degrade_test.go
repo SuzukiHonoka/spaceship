@@ -644,7 +644,7 @@ func TestEndToEnd_DegradedReplacementUsesFreshTLSHandshake(t *testing.T) {
 
 	// Observe TLS DidResume on every server-side handshake.
 	var (
-		hsMu      sync.Mutex
+		hsMu       sync.Mutex
 		handshakes []bool
 	)
 	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -708,6 +708,19 @@ func TestEndToEnd_DegradedReplacementUsesFreshTLSHandshake(t *testing.T) {
 		}
 		sendConcurrentProbes(t, echoAddr, 2, []byte("tls-probe"))
 		time.Sleep(80 * time.Millisecond)
+	}
+
+	// The relay counts a connection when it accepts the TCP socket, before the
+	// server finishes that connection's TLS handshake. Wait for the handshake
+	// itself to be observed instead of reading the count immediately.
+	handshakeCount := func() int {
+		hsMu.Lock()
+		defer hsMu.Unlock()
+		return len(handshakes)
+	}
+	hsDeadline := time.Now().Add(5 * time.Second)
+	for handshakeCount() < 3 && time.Now().Before(hsDeadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	hsMu.Lock()
