@@ -23,7 +23,19 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-const udpNATSendQueueSize = 64
+const (
+	udpNATSendQueueSize = 64
+	// udpNATFlowCacheCapacity bounds the per-4-tuple egress pins. A flow
+	// evicted from the cache is simply routed again on its next datagram.
+	udpNATFlowCacheCapacity = 4096
+	// udpNATLegacyFallbackTTL is how long an egress that answered
+	// ErrPacketSessionUnsupported keeps using legacy 4-tuple UDP before EIM is
+	// retried (matching the RPC client's own legacy cache).
+	udpNATLegacyFallbackTTL = time.Minute
+	// udpNATLegacyReplyWindow bounds how long the one-shot legacy relay for
+	// datagrams queued before a fallback waits for replies.
+	udpNATLegacyReplyWindow = 5 * time.Second
+)
 
 type udpNATKey struct {
 	clientAddr  netip.Addr
@@ -31,6 +43,23 @@ type udpNATKey struct {
 	dstAddr     netip.Addr // set only in AD mode
 	familyV6    bool
 	egressClass string
+}
+
+// udpNATFlowKey identifies one client 4-tuple (client IP:port -> destination
+// IP:port) seen on the TUN.
+type udpNATFlowKey struct {
+	clientAddr netip.Addr
+	clientPort uint16
+	dst        netip.AddrPort
+}
+
+// udpNATFlow pins the routing decision made for a flow's first datagram.
+type udpNATFlow struct {
+	key         udpNATFlowKey
+	egressClass string
+	name        string
+	lastSeen    int64
+	elem        *list.Element
 }
 
 type udpNATOutbound struct {
@@ -45,9 +74,9 @@ type udpNATSession struct {
 	netProto   tcpip.NetworkProtocolNumber
 	family     string
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	sendCh    chan udpNATOutbound
+	ctx      context.Context
+	cancel   context.CancelFunc
+	sendCh   chan udpNATOutbound
 	activity atomic.Int64
 	lruElem  *list.Element
 }
@@ -63,29 +92,178 @@ func (u *udpNATSession) touch() {
 type udpNATManager struct {
 	service *Service
 
-	mu             sync.Mutex
-	sessions       map[udpNATKey]*udpNATSession
-	lru            *list.List
-	legacyFallback atomic.Bool
+	mu       sync.Mutex
+	sessions map[udpNATKey]*udpNATSession
+	lru      *list.List
+	flows    map[udpNATFlowKey]*udpNATFlow
+	flowLRU  *list.List
+	// legacyUntil maps an egress class to the time until which it uses legacy
+	// 4-tuple UDP because its far end does not implement packet sessions.
+	legacyUntil map[string]time.Time
 }
 
 func newUDPNATManager(s *Service) *udpNATManager {
 	return &udpNATManager{
-		service:  s,
-		sessions: make(map[udpNATKey]*udpNATSession),
-		lru:      list.New(),
+		service:     s,
+		sessions:    make(map[udpNATKey]*udpNATSession),
+		lru:         list.New(),
+		flows:       make(map[udpNATFlowKey]*udpNATFlow),
+		flowLRU:     list.New(),
+		legacyUntil: make(map[string]time.Time),
 	}
 }
 
+// resetAll cancels every session and forgets flow pins and legacy-fallback
+// state, so a network change re-evaluates everything from scratch.
 func (m *udpNATManager) resetAll() {
 	m.mu.Lock()
 	sessions := make([]*udpNATSession, 0, len(m.sessions))
 	for _, sess := range m.sessions {
 		sessions = append(sessions, sess)
 	}
+	clear(m.flows)
+	m.flowLRU.Init()
+	clear(m.legacyUntil)
 	m.mu.Unlock()
 	for _, sess := range sessions {
 		sess.cancel()
+	}
+}
+
+func newUDPNATFlowKey(id stack.TransportEndpointID, destination netip.AddrPort) (udpNATFlowKey, bool) {
+	clientAddr, ok := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
+	if !ok {
+		return udpNATFlowKey{}, false
+	}
+	return udpNATFlowKey{
+		clientAddr: clientAddr.Unmap(),
+		clientPort: id.RemotePort,
+		dst:        destination,
+	}, true
+}
+
+// lookupFlow returns the routing decision pinned for flow, if it is still
+// fresh.
+func (m *udpNATManager) lookupFlow(flow udpNATFlowKey) (udpNATFlow, bool) {
+	if m == nil {
+		return udpNATFlow{}, false
+	}
+	now := time.Now().UnixNano()
+	idle := int64(m.service.udpIdleTimeout())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.flows[flow]
+	if !ok {
+		return udpNATFlow{}, false
+	}
+	if now-f.lastSeen > idle {
+		m.flowLRU.Remove(f.elem)
+		delete(m.flows, flow)
+		return udpNATFlow{}, false
+	}
+	f.lastSeen = now
+	m.flowLRU.MoveToFront(f.elem)
+	return udpNATFlow{key: f.key, egressClass: f.egressClass, name: f.name}, true
+}
+
+func (m *udpNATManager) recordFlowLocked(flow udpNATFlowKey, egressClass, name string) {
+	now := time.Now().UnixNano()
+	if f, ok := m.flows[flow]; ok {
+		f.egressClass, f.name, f.lastSeen = egressClass, name, now
+		m.flowLRU.MoveToFront(f.elem)
+		return
+	}
+	if m.flowLRU.Len() >= udpNATFlowCacheCapacity {
+		if back := m.flowLRU.Back(); back != nil {
+			delete(m.flows, back.Value.(*udpNATFlow).key)
+			m.flowLRU.Remove(back)
+		}
+	}
+	f := &udpNATFlow{key: flow, egressClass: egressClass, name: name, lastSeen: now}
+	f.elem = m.flowLRU.PushFront(f)
+	m.flows[flow] = f
+}
+
+func (m *udpNATManager) inLegacyFallback(egressClass string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	until, ok := m.legacyUntil[egressClass]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(m.legacyUntil, egressClass)
+		return false
+	}
+	return true
+}
+
+func (m *udpNATManager) markLegacyFallback(egressClass string) {
+	m.mu.Lock()
+	m.legacyUntil[egressClass] = time.Now().Add(udpNATLegacyFallbackTTL)
+	m.mu.Unlock()
+}
+
+func (m *udpNATManager) sessionKey(
+	id stack.TransportEndpointID,
+	destination netip.AddrPort,
+	egressClass string,
+) (udpNATKey, bool) {
+	clientAddr, ok := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
+	if !ok {
+		return udpNATKey{}, false
+	}
+	key := udpNATKey{
+		clientAddr:  clientAddr.Unmap(),
+		clientPort:  id.RemotePort,
+		familyV6:    destination.Addr().Is6(),
+		egressClass: egressClass,
+	}
+	if m.service.cfg.UDPMapping == UDPMappingAD {
+		key.dstAddr = destination.Addr()
+	}
+	return key, true
+}
+
+// enqueueExisting hands payload to an already-running session for the pinned
+// egress without resolving a route. It reports false when no such session
+// exists (the caller then routes and creates one).
+func (m *udpNATManager) enqueueExisting(
+	id stack.TransportEndpointID,
+	destination netip.AddrPort,
+	egressClass string,
+	payload []byte,
+) bool {
+	key, ok := m.sessionKey(id, destination, egressClass)
+	if !ok {
+		return false
+	}
+	m.mu.Lock()
+	sess, exists := m.sessions[key]
+	if exists {
+		m.lru.MoveToFront(sess.lruElem)
+	}
+	m.mu.Unlock()
+	if !exists {
+		return false
+	}
+	m.enqueue(sess, destination, payload)
+	return true
+}
+
+func (m *udpNATManager) enqueue(sess *udpNATSession, destination netip.AddrPort, payload []byte) {
+	sess.touch()
+	item := udpNATOutbound{
+		payload: append([]byte(nil), payload...),
+		// Always address the original TUN destination. Sending a hostname
+		// would let the far end resolve a different IP, and replies from it
+		// would reach the app from an address it never sent to.
+		target: transport.PacketTarget{Addr: destination, Port: destination.Port()},
+	}
+	select {
+	case sess.sendCh <- item:
+	default:
+		// Per-session queue full under burst: drop datagram cleanly (UDP semantics).
 	}
 }
 
@@ -99,45 +277,28 @@ func (m *udpNATManager) handlePacket(
 	id stack.TransportEndpointID,
 	pkt *stack.PacketBuffer,
 	destination netip.AddrPort,
-	target transport.PacketTarget,
 	route transport.Transport,
 	egressClass string,
+	flow udpNATFlowKey,
+	name string,
 ) (handled bool, ok bool) {
-	if m == nil || m.legacyFallback.Load() {
+	if m == nil {
 		return false, false
 	}
 	sessionDialer, supportsSession := route.(transport.PacketSessionDialer)
-	if !supportsSession {
+	if !supportsSession || m.inLegacyFallback(egressClass) {
 		return false, false
 	}
-	clientAddr, validClient := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
+	key, validClient := m.sessionKey(id, destination, egressClass)
 	if !validClient {
 		return true, false
 	}
-	clientAddr = clientAddr.Unmap()
-
-	familyV6 := destination.Addr().Is6()
 	family := "udp4"
-	if familyV6 {
+	if key.familyV6 {
 		family = "udp6"
 	}
 
-	key := udpNATKey{
-		clientAddr:  clientAddr,
-		clientPort:  id.RemotePort,
-		familyV6:    familyV6,
-		egressClass: egressClass,
-	}
-	if m.service.cfg.UDPMapping == UDPMappingAD {
-		key.dstAddr = destination.Addr()
-	}
-
-	payload := append([]byte(nil), pkt.Data().AsRange().ToSlice()...)
-	if !target.Addr.IsValid() && target.Host == "" {
-		target = transport.PacketTarget{Addr: destination, Port: destination.Port()}
-	}
-
-	sess, created, admitted := m.getOrCreateSession(key, id, pkt.NetworkProtocolNumber, family)
+	sess, created, admitted := m.getOrCreateSession(key, id, pkt.NetworkProtocolNumber, family, flow, name)
 	if !admitted {
 		_ = route.Close()
 		return true, false
@@ -148,12 +309,7 @@ func (m *udpNATManager) handlePacket(
 		go m.runSession(sess, route, sessionDialer)
 	}
 
-	sess.touch()
-	select {
-	case sess.sendCh <- udpNATOutbound{payload: payload, target: target}:
-	default:
-		// Per-session queue full under burst: drop datagram cleanly (UDP semantics).
-	}
+	m.enqueue(sess, destination, pkt.Data().AsRange().ToSlice())
 	return true, true
 }
 
@@ -162,18 +318,22 @@ func (m *udpNATManager) getOrCreateSession(
 	id stack.TransportEndpointID,
 	netProto tcpip.NetworkProtocolNumber,
 	family string,
+	flow udpNATFlowKey,
+	name string,
 ) (sess *udpNATSession, created bool, admitted bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if existing, exists := m.sessions[key]; exists {
 		m.lru.MoveToFront(existing.lruElem)
+		m.recordFlowLocked(flow, key.egressClass, name)
 		return existing, false, true
 	}
 
 	s := m.service
 	if tryAcquireSlot(s.udpSessionSlots) {
 		if s.beginFlow() {
+			m.recordFlowLocked(flow, key.egressClass, name)
 			return m.insertSessionLocked(key, id, netProto, family), true, true
 		}
 		releaseSlot(s.udpSessionSlots)
@@ -190,6 +350,7 @@ func (m *udpNATManager) getOrCreateSession(
 		m.lru.Remove(back)
 		victim.lruElem = nil
 		victim.cancel()
+		m.recordFlowLocked(flow, key.egressClass, name)
 		return m.insertSessionLocked(key, id, netProto, family), true, true
 	}
 
@@ -200,6 +361,7 @@ func (m *udpNATManager) getOrCreateSession(
 	if !evicted {
 		return nil, false, false
 	}
+	m.recordFlowLocked(flow, key.egressClass, name)
 	return m.insertSessionLocked(key, id, netProto, family), true, true
 }
 
@@ -243,6 +405,14 @@ func (m *udpNATManager) finishSession(sess *udpNATSession) {
 	m.service.endFlow()
 }
 
+// isFatalPacketWriteError reports whether a MultiPacketConn write error means
+// the session itself is gone. Anything else (an unreachable or unresolvable
+// destination, a filtered port, an oversized datagram) affects only that one
+// datagram and must not tear down a mapping other peers still use.
+func isFatalPacketWriteError(err error) bool {
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF)
+}
+
 func (m *udpNATManager) runSession(
 	sess *udpNATSession,
 	route transport.Transport,
@@ -255,7 +425,7 @@ func (m *udpNATManager) runSession(
 	conn, err := dialer.DialPacketSession(sess.ctx, sess.family, filtering)
 	if err != nil {
 		if errors.Is(err, transport.ErrPacketSessionUnsupported) {
-			m.legacyFallback.Store(true)
+			m.markLegacyFallback(sess.key.egressClass)
 			m.relayViaLegacyFallback(sess, route)
 			return
 		}
@@ -310,8 +480,12 @@ func (m *udpNATManager) runSession(
 						errc <- nil
 						return
 					}
-					errc <- writeErr
-					return
+					if isFatalPacketWriteError(writeErr) {
+						errc <- writeErr
+						return
+					}
+					// Per-datagram failure: drop it and keep the mapping.
+					continue
 				}
 				if len(item.payload) > 0 {
 					transport.GlobalStats.AddTx(uint64(len(item.payload)))
@@ -375,39 +549,61 @@ func (m *udpNATManager) runSession(
 	}
 }
 
-// relayViaLegacyFallback forwards the already-queued first datagram(s) over
-// legacy per-target PacketDialer when a server responds with Unimplemented to
-// ProxyPacket, avoiding losing the initial packet on legacy servers.
+// relayViaLegacyFallback forwards every datagram queued before the far end
+// answered Unimplemented to ProxyPacket over legacy per-target PacketDialer
+// sockets, and relays replies for a short window, so the first packets of a
+// flow are not lost while later packets switch to the 4-tuple path.
 func (m *udpNATManager) relayViaLegacyFallback(sess *udpNATSession, route transport.Transport) {
-	select {
-	case first := <-sess.sendCh:
-		targetStr := ""
-		if first.target.Addr.IsValid() {
-			targetStr = first.target.Addr.String()
-		} else if first.target.Host != "" && first.target.Port > 0 {
-			targetStr = net.JoinHostPort(first.target.Host, fmt.Sprintf("%d", first.target.Port))
-		} else {
-			return
-		}
-		packet, targetAddr, err := dialUDPPacket(sess.ctx, route, sess.family, targetStr)
-		if err != nil {
-			return
-		}
-		defer utils.Close(packet)
-		_ = packet.SetWriteDeadline(time.Now().Add(m.service.udpIdleTimeout()))
-		if _, err := packet.WriteTo(first.payload, targetAddr); err != nil {
-			return
-		}
-		buf := make([]byte, udpDatagramSize)
-		_ = packet.SetReadDeadline(time.Now().Add(min(m.service.udpIdleTimeout(), 5*time.Second)))
-		n, _, err := packet.ReadFrom(buf)
-		if err != nil || !first.target.Addr.IsValid() {
-			return
-		}
-		peerIP := tcpipAddressFromNetip(first.target.Addr.Addr().Unmap())
-		_ = m.service.writeUDPBack(peerIP, first.target.Addr.Port(), sess.clientIP, sess.clientPort, sess.netProto, buf[:n])
-	default:
+	type legacyConn struct {
+		packet net.PacketConn
+		addr   net.Addr
 	}
+	conns := make(map[netip.AddrPort]legacyConn)
+	timeout := m.service.udpIdleTimeout()
+drain:
+	for {
+		select {
+		case item := <-sess.sendCh:
+			dst := item.target.Addr
+			if !dst.IsValid() {
+				continue
+			}
+			lc, ok := conns[dst]
+			if !ok {
+				packet, targetAddr, err := dialUDPPacket(sess.ctx, route, sess.family, dst.String())
+				if err != nil {
+					continue
+				}
+				lc = legacyConn{packet: packet, addr: targetAddr}
+				conns[dst] = lc
+			}
+			_ = lc.packet.SetWriteDeadline(time.Now().Add(timeout))
+			_, _ = lc.packet.WriteTo(item.payload, lc.addr)
+		default:
+			break drain
+		}
+	}
+
+	window := min(timeout, udpNATLegacyReplyWindow)
+	var wg sync.WaitGroup
+	for dst, lc := range conns {
+		wg.Go(func() {
+			defer utils.Close(lc.packet)
+			stop := context.AfterFunc(sess.ctx, func() { _ = lc.packet.Close() })
+			defer stop()
+			_ = lc.packet.SetReadDeadline(time.Now().Add(window))
+			buf := make([]byte, udpDatagramSize)
+			peerIP := tcpipAddressFromNetip(dst.Addr().Unmap())
+			for {
+				n, _, err := lc.packet.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				_ = m.service.writeUDPBack(peerIP, dst.Port(), sess.clientIP, sess.clientPort, sess.netProto, buf[:n])
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func tcpipAddressFromNetip(addr netip.Addr) tcpip.Address {
@@ -474,6 +670,3 @@ func (s *Service) writeUDPBack(
 	}
 	return nil
 }
-
-// suppress unused import warning if io is not referenced elsewhere in this file.
-var _ = io.EOF

@@ -89,11 +89,24 @@ func (s *Service) handleGeneralUDPPacket(id stack.TransportEndpointID, pkt *stac
 	}
 
 	if s.udpNAT != nil && s.cfg.UDPMapping != UDPMappingAPD {
-		route, target, routeErr := s.resolveUDPRoute(destination, pkt.Data().AsRange().ToSlice())
+		payload := pkt.Data().AsRange().ToSlice()
+		flow, validFlow := newUDPNATFlowKey(id, destination)
+		if !validFlow {
+			return false
+		}
+		// The first datagram of a flow decides its egress. Later datagrams of
+		// the same 4-tuple (for example QUIC short-header packets, which carry
+		// no SNI) reuse that decision instead of being re-routed by IP, which
+		// could send one connection out of two different egresses.
+		pinned, hasPin := s.udpNAT.lookupFlow(flow)
+		if hasPin && s.udpNAT.enqueueExisting(id, destination, pinned.egressClass, payload) {
+			return true
+		}
+		route, name, routeErr := s.resolveUDPRoute(destination, payload, pinned.name, hasPin)
 		if routeErr != nil {
 			return false
 		}
-		if handled, ok := s.udpNAT.handlePacket(id, pkt, destination, target, route, route.String()); handled {
+		if handled, ok := s.udpNAT.handlePacket(id, pkt, destination, route, route.String(), flow, name); handled {
 			return ok
 		}
 		// Route does not support PacketSessionDialer; close it and fall back to
@@ -104,14 +117,23 @@ func (s *Service) handleGeneralUDPPacket(id stack.TransportEndpointID, pkt *stac
 	return s.handleLegacyUDPPacket(id, pkt)
 }
 
-func (s *Service) resolveUDPRoute(destination netip.AddrPort, payload []byte) (transport.Transport, transport.PacketTarget, error) {
+// resolveUDPRoute selects the egress for a UDP flow headed to destination.
+// The returned name is the QUIC SNI used for routing ("" when routing by IP).
+// When pinned is true, pinnedName (the first datagram's decision) is used
+// instead of sniffing this datagram.
+func (s *Service) resolveUDPRoute(
+	destination netip.AddrPort,
+	payload []byte,
+	pinnedName string,
+	pinned bool,
+) (transport.Transport, string, error) {
 	ip := destination.Addr().String()
 	s.hooksMu.RLock()
 	custom := s.customRoute
 	s.hooksMu.RUnlock()
 
-	name := ""
-	if custom || router.IPNeedsSniff(ip) {
+	name := pinnedName
+	if !pinned && (custom || router.IPNeedsSniff(ip)) {
 		name = sniff.QUICServerName(payload)
 	}
 	var (
@@ -126,14 +148,9 @@ func (s *Service) resolveUDPRoute(destination netip.AddrPort, payload []byte) (t
 		route, err = s.routeUDP(ip)
 	}
 	if err != nil {
-		return nil, transport.PacketTarget{}, err
+		return nil, "", err
 	}
-
-	targetHost := router.DialHost(route, ip, name)
-	if targetHost != ip && name != "" {
-		return route, transport.PacketTarget{Host: targetHost, Port: destination.Port()}, nil
-	}
-	return route, transport.PacketTarget{Addr: destination, Port: destination.Port()}, nil
+	return route, name, nil
 }
 
 // handleLegacyUDPPacket opens one 4-tuple session for id. Later datagrams for

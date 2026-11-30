@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sys/windows"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -63,16 +64,24 @@ type windowsTUNDevice struct {
 	stopEvent windows.Handle
 	luid      uint64
 
+	// readMu and writeMu are held for the whole of each ReadPacket and
+	// WritePacket call. Close takes both before WintunEndSession, which must
+	// not run while any other call on the session is in progress.
+	readMu    sync.Mutex
 	writeMu   sync.Mutex
-	closeMu   sync.Mutex
-	closed    bool
+	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 }
 
 func (d *windowsTUNDevice) ReadPacket(buf []byte) (int, error) {
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
 	handles := []windows.Handle{d.readWait, d.stopEvent}
 	for {
+		if d.closed.Load() {
+			return 0, errDeviceClosed
+		}
 		pkt, err := d.session.ReceivePacket()
 		if err == nil {
 			n := copy(buf, pkt)
@@ -96,11 +105,7 @@ func (d *windowsTUNDevice) ReadPacket(buf []byte) (int, error) {
 func (d *windowsTUNDevice) WritePacket(pkt *stack.PacketBuffer) error {
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
-
-	d.closeMu.Lock()
-	closed := d.closed
-	d.closeMu.Unlock()
-	if closed {
+	if d.closed.Load() {
 		return errDeviceClosed
 	}
 
@@ -126,11 +131,16 @@ func (d *windowsTUNDevice) WritePacket(pkt *stack.PacketBuffer) error {
 
 func (d *windowsTUNDevice) Close() error {
 	d.closeOnce.Do(func() {
-		d.closeMu.Lock()
-		d.closed = true
-		d.closeMu.Unlock()
+		d.closed.Store(true)
+		// Wake a reader blocked in WaitForMultipleObjects (manual-reset event),
+		// then wait for in-flight reads and writes to leave the ring before
+		// ending the session.
 		_ = windows.SetEvent(d.stopEvent)
+		d.writeMu.Lock()
+		d.readMu.Lock()
 		d.session.End()
+		d.readMu.Unlock()
+		d.writeMu.Unlock()
 		d.closeErr = errors.Join(
 			d.adapter.Close(),
 			windows.CloseHandle(d.stopEvent),

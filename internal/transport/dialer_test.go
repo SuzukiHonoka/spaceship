@@ -220,3 +220,21 @@ func TestFixedResolverConfiguration(t *testing.T) {
 		t.Fatalf("NewFixedResolver() = %+v", resolver)
 	}
 }
+
+func TestRestoreOutboundInterfaceRoundTrip(t *testing.T) {
+	original := CurrentOutboundInterface()
+	t.Cleanup(func() { RestoreOutboundInterface(original) })
+
+	RestoreOutboundInterface(OutboundInterfaceBinding{})
+	before := CurrentOutboundInterface()
+
+	RestoreOutboundInterface(OutboundInterfaceBinding{Index: 7, Name: "wlan0"})
+	if got := CurrentOutboundInterface(); got.Index != 7 || got.Name != "wlan0" {
+		t.Fatalf("binding = %+v, want {7 wlan0}", got)
+	}
+
+	RestoreOutboundInterface(before)
+	if got := CurrentOutboundInterface(); got != (OutboundInterfaceBinding{}) {
+		t.Fatalf("restored binding = %+v, want none", got)
+	}
+}

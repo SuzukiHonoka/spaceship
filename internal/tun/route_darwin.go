@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/netip"
 	"os/exec"
 	"sync"
 
@@ -17,7 +16,7 @@ import (
 type darwinRouteController struct {
 	deviceName string
 	monitor    netmon.Monitor
-	prevIfIdx  uint32
+	prevIf     transport.OutboundInterfaceBinding
 	v4Routes   []string
 	v6Routes   []string
 	closeOnce  sync.Once
@@ -25,7 +24,7 @@ type darwinRouteController struct {
 }
 
 func setupPlatformAutoRoute(_ context.Context, cfg Config, deviceName string, service *Service) (routeController, error) {
-	prevIfIdx := transport.OutboundInterfaceIndex()
+	prevIf := transport.CurrentOutboundInterface()
 
 	mon, err := netmon.NewMonitor(deviceName)
 	if err != nil {
@@ -54,7 +53,7 @@ func setupPlatformAutoRoute(_ context.Context, cfg Config, deviceName string, se
 	ctrl := &darwinRouteController{
 		deviceName: deviceName,
 		monitor:    mon,
-		prevIfIdx:  prevIfIdx,
+		prevIf:     prevIf,
 	}
 
 	// Assign IPv4/IPv6 addresses to utunN.
@@ -149,10 +148,8 @@ func (c *darwinRouteController) Close() error {
 		for _, cidr := range c.v6Routes {
 			_ = runDarwinRoute("delete", "-inet6", "-net", cidr)
 		}
-		transport.SetOutboundInterfaceIndex(c.prevIfIdx)
+		transport.RestoreOutboundInterface(c.prevIf)
 		c.closeErr = errors.Join(errs...)
 	})
 	return c.closeErr
 }
-
-var _ = netip.Prefix{}

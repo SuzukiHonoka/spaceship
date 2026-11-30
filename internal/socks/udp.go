@@ -456,10 +456,11 @@ type udpPacket struct {
 type UDPRelay struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
-	relay     net.PacketConn // client-facing UDP socket
-	clientIP  net.IP         // allowed client IP (from TCP auth)
-	natTable  natTable       // target addr → *natEntry (legacy 4-tuple fallback)
+	relay     net.PacketConn  // client-facing UDP socket
+	clientIP  net.IP          // allowed client IP (from TCP auth)
+	natTable  natTable        // target addr → *natEntry (legacy 4-tuple fallback)
 	eimTable  eimSessionTable // (clientAddr, egress, family) → *eimSessionEntry (full-cone EIM)
+	eimRoutes eimRouteCache   // (clientAddr, destination IP) → cached EIM/legacy decision
 	dialGroup singleflight.Group
 	jobs      chan udpPacket // reader → worker pool
 	done      chan struct{}  // closed when relay is shutting down
@@ -964,6 +965,7 @@ func (r *UDPRelay) Close() error {
 		for _, entry := range r.eimTable.Drain() {
 			entry.Close()
 		}
+		r.eimRoutes.clear()
 		if r.associationHeld {
 			r.associationLimiter.release(r.clientKey)
 			r.associationHeld = false

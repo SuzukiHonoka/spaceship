@@ -303,11 +303,11 @@ func BuildQUICInitial(serverName string, version uint32) ([]byte, error) {
 	clientHello := record[5:]
 
 	var (
-		salt      []byte
-		pktType   byte
-		keyLabel  string
-		ivLabel   string
-		hpLabel   string
+		salt     []byte
+		pktType  byte
+		keyLabel string
+		ivLabel  string
+		hpLabel  string
 	)
 	switch version {
 	case QUICVersion1:

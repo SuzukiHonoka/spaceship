@@ -5,6 +5,9 @@ package tun
 import (
 	"net/netip"
 	"testing"
+
+	"github.com/google/nftables/expr"
+	"golang.org/x/sys/unix"
 )
 
 func TestAutoRedirectSpec_MergesExcludeIntervals(t *testing.T) {
@@ -30,5 +33,25 @@ func TestAutoRedirectSpec_MergesExcludeIntervals(t *testing.T) {
 	}
 	if pickAutoRedirectTUNMark(0x5351) == 0x5351 {
 		t.Fatal("pickAutoRedirectTUNMark must avoid colliding with BypassMark")
+	}
+}
+
+func TestTCPRedirectExprs_IPv4OnlyListenerSkipsIPv6(t *testing.T) {
+	spec := autoRedirectRuleSpec{redirectPort: 12345}
+	if got := len(tcpRedirectExprs(spec)); got != 4 {
+		t.Fatalf("dual-stack redirect exprs = %d, want 4 (no family match)", got)
+	}
+	spec.redirectIPv4Only = true
+	exprs := tcpRedirectExprs(spec)
+	if len(exprs) != 6 {
+		t.Fatalf("ipv4-only redirect exprs = %d, want 6 (with nfproto match)", len(exprs))
+	}
+	meta, ok := exprs[0].(*expr.Meta)
+	if !ok || meta.Key != expr.MetaKeyNFPROTO {
+		t.Fatalf("first expr = %#v, want nfproto meta", exprs[0])
+	}
+	cmp, ok := exprs[1].(*expr.Cmp)
+	if !ok || len(cmp.Data) != 1 || cmp.Data[0] != unix.NFPROTO_IPV4 {
+		t.Fatalf("second expr = %#v, want nfproto == ipv4", exprs[1])
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -110,14 +109,6 @@ func reportMuxFanoutCost(b *testing.B, sessions int, cpuBefore time.Duration, sa
 	if len(samples) > 0 {
 		reportRTT(b, samples)
 	}
-}
-
-func procCPU() time.Duration {
-	var usage syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
-		return 0
-	}
-	return time.Duration(usage.Utime.Nano()) + time.Duration(usage.Stime.Nano())
 }
 
 // muxSession is one proxied echo flow checked out from the pool on its own.

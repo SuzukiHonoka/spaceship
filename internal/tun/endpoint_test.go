@@ -114,10 +114,10 @@ func TestPacketEndpoint_FiltersNoiseAndDeliversUnicast(t *testing.T) {
 	}()
 
 	// Noise packets that must be dropped before gVisor:
-	dev.in <- []byte{0x00, 0x01}                                 // truncated
-	dev.in <- buildMinimalIPv4Packet([4]byte{255, 255, 255, 255}) // broadcast
-	dev.in <- buildMinimalIPv4Packet([4]byte{224, 0, 0, 251})     // IPv4 multicast (mDNS)
-	dev.in <- buildMinimalIPv4Packet([4]byte{0, 0, 0, 0})         // unspecified
+	dev.in <- []byte{0x00, 0x01}                                                                        // truncated
+	dev.in <- buildMinimalIPv4Packet([4]byte{255, 255, 255, 255})                                       // broadcast
+	dev.in <- buildMinimalIPv4Packet([4]byte{224, 0, 0, 251})                                           // IPv4 multicast (mDNS)
+	dev.in <- buildMinimalIPv4Packet([4]byte{0, 0, 0, 0})                                               // unspecified
 	dev.in <- buildMinimalIPv6Packet([16]byte{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb}) // IPv6 multicast
 
 	// Valid global unicast IPv4 and IPv6 packets:
@@ -164,9 +164,9 @@ type errPacketDevice struct {
 	err error
 }
 
-func (e errPacketDevice) ReadPacket([]byte) (int, error)   { return 0, e.err }
+func (e errPacketDevice) ReadPacket([]byte) (int, error)        { return 0, e.err }
 func (e errPacketDevice) WritePacket(*stack.PacketBuffer) error { return e.err }
-func (e errPacketDevice) Close() error                     { return nil }
+func (e errPacketDevice) Close() error                          { return nil }
 
 func TestPacketEndpoint_ReportsUnexpectedReadFailure(t *testing.T) {
 	want := errors.New("link failed")

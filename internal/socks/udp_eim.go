@@ -98,33 +98,89 @@ func (t *eimSessionTable) Drain() []*eimSessionEntry {
 	return entries
 }
 
+// eimRouteCacheTTL bounds how long a relay reuses one routing decision for a
+// (client, destination IP) pair, so a router reload takes effect promptly.
+const eimRouteCacheTTL = 30 * time.Second
+
+// eimRouteDecision caches whether datagrams from one client to one destination
+// IP use an EIM packet session (and which one) or the legacy 4-tuple path, so
+// the router does not build and close a transport for every datagram.
+type eimRouteDecision struct {
+	eim        bool
+	sessionKey string
+	expires    int64
+}
+
+type eimRouteCache struct {
+	mu      sync.Mutex
+	entries map[string]eimRouteDecision
+}
+
+func (c *eimRouteCache) get(key string, now int64) (eimRouteDecision, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d, ok := c.entries[key]
+	if !ok {
+		return eimRouteDecision{}, false
+	}
+	if now >= d.expires {
+		delete(c.entries, key)
+		return eimRouteDecision{}, false
+	}
+	return d, true
+}
+
+func (c *eimRouteCache) put(key string, d eimRouteDecision, limit int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]eimRouteDecision)
+	}
+	if _, exists := c.entries[key]; !exists && limit > 0 && len(c.entries) >= limit {
+		now := time.Now().UnixNano()
+		for k, v := range c.entries {
+			if now >= v.expires {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= limit {
+			for k := range c.entries {
+				delete(c.entries, k)
+				break
+			}
+		}
+	}
+	c.entries[key] = d
+}
+
+func (c *eimRouteCache) clear() {
+	c.mu.Lock()
+	c.entries = nil
+	c.mu.Unlock()
+}
+
+// packetTargetFromAddrSpec maps a SOCKS5 UDP destination to an EIM packet
+// target. Only IP destinations use EIM: a domain target stays on the legacy
+// 4-tuple path, which dials "udp" with dual-stack resolution (so IPv6-only
+// names work) and lets a proxy egress resolve the name remotely.
 func packetTargetFromAddrSpec(spec *AddrSpec) (target transport.PacketTarget, family string, ok bool) {
-	if spec == nil || spec.Port == 0 {
+	if spec == nil || spec.Port == 0 || len(spec.IP) == 0 {
 		return transport.PacketTarget{}, "", false
 	}
-	if len(spec.IP) > 0 {
-		addr, parsed := netip.AddrFromSlice(spec.IP)
-		if !parsed {
-			return transport.PacketTarget{}, "", false
-		}
-		addr = addr.Unmap()
-		if addr.Is4() {
-			family = "udp4"
-		} else {
-			family = "udp6"
-		}
-		return transport.PacketTarget{
-			Addr: netip.AddrPortFrom(addr, spec.Port),
-			Port: spec.Port,
-		}, family, true
+	addr, parsed := netip.AddrFromSlice(spec.IP)
+	if !parsed {
+		return transport.PacketTarget{}, "", false
 	}
-	if spec.FQDN != "" {
-		return transport.PacketTarget{
-			Host: spec.FQDN,
-			Port: spec.Port,
-		}, "udp4", true
+	addr = addr.Unmap()
+	if addr.Is4() {
+		family = "udp4"
+	} else {
+		family = "udp6"
 	}
-	return transport.PacketTarget{}, "", false
+	return transport.PacketTarget{
+		Addr: netip.AddrPortFrom(addr, spec.Port),
+		Port: spec.Port,
+	}, family, true
 }
 
 // tryHandlePacketEIM forwards a SOCKS5 UDP datagram through an EIM
@@ -141,10 +197,19 @@ func (r *UDPRelay) tryHandlePacketEIM(header *UDPHeader, payload []byte, clientA
 	default:
 	}
 
-	host := header.Addr.FQDN
-	if host == "" && dst.Addr.IsValid() {
-		host = dst.Addr.Addr().String()
+	host := dst.Addr.Addr().String()
+	limit := orDefault(r.maxNATEntries, defaultMaxNATEntries)
+	routeKey := clientAddr.String() + "|" + host
+	now := time.Now()
+	if decision, cached := r.eimRoutes.get(routeKey, now.UnixNano()); cached {
+		if !decision.eim {
+			return false
+		}
+		if entry, live := r.eimTable.Load(decision.sessionKey); live {
+			return r.writeEIM(entry, payload, dst, header)
+		}
 	}
+
 	getRoute := r.getRoute
 	if getRoute == nil {
 		getRoute = router.GetRoute
@@ -154,9 +219,11 @@ func (r *UDPRelay) tryHandlePacketEIM(header *UDPHeader, payload []byte, clientA
 		// Let the legacy path log/handle route errors identically.
 		return false
 	}
+	expires := now.Add(eimRouteCacheTTL).UnixNano()
 	sessionDialer, supportsEIM := route.(transport.PacketSessionDialer)
 	if !supportsEIM {
 		_ = route.Close()
+		r.eimRoutes.put(routeKey, eimRouteDecision{expires: expires}, limit*4)
 		return false
 	}
 
@@ -169,13 +236,18 @@ func (r *UDPRelay) tryHandlePacketEIM(header *UDPHeader, payload []byte, clientA
 		entry, dialErr = r.getOrCreateEIMSession(key, route, sessionDialer, family, clientAddr)
 		if dialErr != nil {
 			if errors.Is(dialErr, transport.ErrPacketSessionUnsupported) {
+				r.eimRoutes.put(routeKey, eimRouteDecision{expires: expires}, limit*4)
 				return false
 			}
 			log.Printf("socks5: udp eim session %s failed: %v", key, dialErr)
 			return true
 		}
 	}
+	r.eimRoutes.put(routeKey, eimRouteDecision{eim: true, sessionKey: key, expires: expires}, limit*4)
+	return r.writeEIM(entry, payload, dst, header)
+}
 
+func (r *UDPRelay) writeEIM(entry *eimSessionEntry, payload []byte, dst transport.PacketTarget, header *UDPHeader) bool {
 	if err := entry.session.WritePacketTo(payload, dst); err != nil {
 		log.Printf("socks5: udp eim write to %s: %v", header.Addr.Address(), err)
 		return true

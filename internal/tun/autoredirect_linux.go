@@ -32,14 +32,17 @@ type linuxAutoRedirect struct {
 }
 
 type autoRedirectRuleSpec struct {
-	tableName      string
-	tunName        string
-	redirectPort   uint16
-	bypassMark     uint32
-	tunMark        uint32
-	includeForward bool
-	excludeV4      []netip.Prefix
-	excludeV6      []netip.Prefix
+	tableName    string
+	tunName      string
+	redirectPort uint16
+	// redirectIPv4Only limits TCP REDIRECT rules to IPv4 when the redirect
+	// listener could not bind IPv6.
+	redirectIPv4Only bool
+	bypassMark       uint32
+	tunMark          uint32
+	includeForward   bool
+	excludeV4        []netip.Prefix
+	excludeV6        []netip.Prefix
 }
 
 func startLinuxAutoRedirect(
@@ -49,14 +52,15 @@ func startLinuxAutoRedirect(
 	tunMark uint32,
 	service *Service,
 ) (*linuxAutoRedirect, error) {
-	listenAddr := ":0"
-	if !hasIPv6Address(cfg.Address) {
-		listenAddr = "127.0.0.1:0"
-	}
-	ln, err := net.Listen("tcp", listenAddr)
+	// REDIRECT rewrites the destination to ::1 / 127.0.0.1 for locally
+	// generated packets and to the inbound interface's primary address in
+	// PREROUTING, so the listener must accept every address and both families,
+	// independent of the TUN's own addresses. input_guard rejects connections
+	// to this port that were not redirected.
+	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
-		// Fallback to IPv4 loopback on IPv4-only kernels.
-		ln, err = net.Listen("tcp4", "127.0.0.1:0")
+		// IPv6 unavailable in this kernel: fall back to an IPv4 wildcard.
+		ln, err = net.Listen("tcp4", "0.0.0.0:0")
 		if err != nil {
 			return nil, fmt.Errorf("tun: auto_redirect bind listener: %w", err)
 		}
@@ -67,6 +71,9 @@ func startLinuxAutoRedirect(
 		return nil, fmt.Errorf("tun: auto_redirect unexpected listener address %v", ln.Addr())
 	}
 	port := uint16(tcpAddr.Port)
+	// An IPv4-only listener cannot accept redirected IPv6 TCP; leave IPv6 TCP
+	// alone in that case instead of redirecting it to a closed port.
+	ipv4Only := tcpAddr.IP.To4() != nil
 
 	redirectCfg := &redirect.Config{
 		MaxConnections: cfg.MaxConnections,
@@ -90,6 +97,7 @@ func startLinuxAutoRedirect(
 	}()
 
 	spec := buildAutoRedirectSpec(cfg, tunName, port, tunMark)
+	spec.redirectIPv4Only = ipv4Only
 	if err := installNFTables(spec); err != nil {
 		_ = srv.Close()
 		<-serveDone
@@ -120,15 +128,6 @@ func (a *linuxAutoRedirect) Close() error {
 		a.closeErr = errors.Join(errs...)
 	})
 	return a.closeErr
-}
-
-func hasIPv6Address(addrs []netip.Prefix) bool {
-	for _, a := range addrs {
-		if a.Addr().Is6() {
-			return true
-		}
-	}
-	return false
 }
 
 func buildAutoRedirectSpec(cfg Config, tunName string, port uint16, tunMark uint32) autoRedirectRuleSpec {
@@ -304,12 +303,7 @@ func populateNFTables(conn *nftables.Conn, spec autoRedirectRuleSpec) error {
 	conn.AddRule(&nftables.Rule{
 		Table: table,
 		Chain: natOutput,
-		Exprs: []expr.Any{
-			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
-			&expr.Immediate{Register: 1, Data: binaryutil.BigEndian.PutUint16(spec.redirectPort)},
-			&expr.Redir{RegisterProtoMin: 1},
-		},
+		Exprs: tcpRedirectExprs(spec),
 	})
 
 	// Chain 2: ROUTE OUTPUT — mark local UDP so the policy rule routes it into TUN.
@@ -404,6 +398,24 @@ func populateNFTables(conn *nftables.Conn, spec autoRedirectRuleSpec) error {
 	}
 
 	return nil
+}
+
+// tcpRedirectExprs redirects TCP to the internal redirect listener, limited to
+// IPv4 when that listener has no IPv6 socket.
+func tcpRedirectExprs(spec autoRedirectRuleSpec) []expr.Any {
+	var exprs []expr.Any
+	if spec.redirectIPv4Only {
+		exprs = append(exprs,
+			&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
+		)
+	}
+	return append(exprs,
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		&expr.Immediate{Register: 1, Data: binaryutil.BigEndian.PutUint16(spec.redirectPort)},
+		&expr.Redir{RegisterProtoMin: 1},
+	)
 }
 
 func nftIfname(name string) []byte {

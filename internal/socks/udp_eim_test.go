@@ -2,6 +2,7 @@ package socks
 
 import (
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,5 +86,71 @@ func TestUDPRelay_FullConeEIM(t *testing.T) {
 	peerBAddr := peerB.LocalAddr().(*net.UDPAddr)
 	if !respHdr.Addr.IP.Equal(peerBAddr.IP) || int(respHdr.Addr.Port) != peerBAddr.Port {
 		t.Fatalf("response addr = %s:%d, want %s:%d", respHdr.Addr.IP, respHdr.Addr.Port, peerBAddr.IP, peerBAddr.Port)
+	}
+}
+
+// TestPacketTargetFromAddrSpec_FQDNUsesLegacyPath verifies that domain targets
+// stay on the dual-stack legacy NAT path instead of a fixed-family EIM session.
+func TestPacketTargetFromAddrSpec_FQDNUsesLegacyPath(t *testing.T) {
+	if _, _, ok := packetTargetFromAddrSpec(&AddrSpec{FQDN: "ipv6only.example", Port: 3478}); ok {
+		t.Fatal("FQDN target must fall back to the legacy path")
+	}
+	target, family, ok := packetTargetFromAddrSpec(&AddrSpec{IP: net.ParseIP("2001:db8::1"), Port: 3478})
+	if !ok || family != "udp6" || !target.Addr.IsValid() {
+		t.Fatalf("IPv6 target = %+v family=%q ok=%v, want udp6 EIM target", target, family, ok)
+	}
+}
+
+// TestUDPRelay_EIMCachesRouteDecision verifies that a stream of datagrams to
+// one destination resolves the route once rather than once per datagram.
+func TestUDPRelay_EIMCachesRouteDecision(t *testing.T) {
+	relay, err := NewUDPRelay(net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatalf("NewUDPRelay: %v", err)
+	}
+	var lookups atomic.Int32
+	relay.getRoute = func(string) (transport.Transport, error) {
+		lookups.Add(1)
+		return direct.New(), nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = relay.Run()
+	}()
+	defer func() {
+		_ = relay.Close()
+		<-done
+	}()
+
+	clientSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen client: %v", err)
+	}
+	defer func() { _ = clientSock.Close() }()
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen peer: %v", err)
+	}
+	defer func() { _ = peer.Close() }()
+
+	peerAddr := peer.LocalAddr().(*net.UDPAddr)
+	hdr, err := MarshalUDPHeader(&AddrSpec{IP: peerAddr.IP, Port: uint16(peerAddr.Port)})
+	if err != nil {
+		t.Fatalf("MarshalUDPHeader: %v", err)
+	}
+	buf := make([]byte, 256)
+	const datagrams = 5
+	for i := range datagrams {
+		if _, err := clientSock.WriteTo(append(append([]byte(nil), hdr...), byte('0'+i)), relay.RelayAddr()); err != nil {
+			t.Fatalf("client write %d: %v", i, err)
+		}
+		_ = peer.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, _, err := peer.ReadFromUDPAddrPort(buf); err != nil {
+			t.Fatalf("peer read %d: %v", i, err)
+		}
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("route lookups = %d for %d datagrams, want 1", got, datagrams)
 	}
 }

@@ -15,10 +15,10 @@ import (
 const DefaultBypassMark uint32 = 0x5350
 
 var (
-	bypassMark            atomic.Uint32
-	outboundIfIndex       atomic.Uint32
-	outboundIfName        atomic.Pointer[string]
-	outboundResolver      atomic.Pointer[net.Resolver]
+	bypassMark       atomic.Uint32
+	outboundIfIndex  atomic.Uint32
+	outboundIfName   atomic.Pointer[string]
+	outboundResolver atomic.Pointer[net.Resolver]
 	// outboundProtector is optional. Nil means outbound sockets get no extra
 	// protection beyond the bypass mark.
 	outboundProtector atomic.Pointer[socketProtector]
@@ -59,6 +59,32 @@ func SetOutboundInterface(name string) error {
 	outboundIfName.Store(&n)
 	outboundIfIndex.Store(uint32(iface.Index))
 	return nil
+}
+
+// OutboundInterfaceBinding is a snapshot of the outbound interface binding,
+// used by route controllers to restore the previous state on shutdown.
+type OutboundInterfaceBinding struct {
+	Index uint32
+	Name  string
+}
+
+// CurrentOutboundInterface snapshots the outbound interface binding.
+func CurrentOutboundInterface() OutboundInterfaceBinding {
+	return OutboundInterfaceBinding{Index: OutboundInterfaceIndex(), Name: OutboundInterfaceName()}
+}
+
+// RestoreOutboundInterface reinstalls a binding captured by
+// CurrentOutboundInterface without looking the interface up again, so a
+// binding that existed before a TUN started (including "none") comes back
+// exactly as it was.
+func RestoreOutboundInterface(b OutboundInterfaceBinding) {
+	if b.Name == "" {
+		outboundIfName.Store(nil)
+	} else {
+		n := b.Name
+		outboundIfName.Store(&n)
+	}
+	outboundIfIndex.Store(b.Index)
 }
 
 // OutboundInterfaceName returns the configured outbound interface name, or "".

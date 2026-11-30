@@ -14,11 +14,11 @@ type PeerFilter struct {
 	mode     PacketFiltering
 	capacity int
 
-	mu       sync.Mutex
-	ips      map[netip.Addr]*list.Element
-	ipLRU    *list.List
-	peers    map[netip.AddrPort]*list.Element
-	peerLRU  *list.List
+	mu      sync.Mutex
+	ips     map[netip.Addr]*list.Element
+	ipLRU   *list.List
+	peers   map[netip.AddrPort]*list.Element
+	peerLRU *list.List
 }
 
 // NewPeerFilter creates a PeerFilter for mode. Capacity defaults to 1024 when

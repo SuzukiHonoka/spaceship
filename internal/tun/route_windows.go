@@ -18,25 +18,56 @@ import (
 type windowsRouteController struct {
 	deviceName string
 	monitor    netmon.Monitor
-	prevIfIdx  uint32
+	prevIf     transport.OutboundInterfaceBinding
 	v4Routes   []string
 	v6Routes   []string
+	excludes   []windowsExcludeRoute
 	closeOnce  sync.Once
 	closeErr   error
 }
 
+// windowsExcludeRoute is a route_exclude_address entry pinned to the physical
+// interface so it outranks the TUN's split-default routes.
+type windowsExcludeRoute struct {
+	ipv6    bool
+	prefix  string
+	ifIndex uint32
+	nextHop netip.Addr
+}
+
+func (r windowsExcludeRoute) netshArgs(verb string) []string {
+	family := "ipv4"
+	if r.ipv6 {
+		family = "ipv6"
+	}
+	args := []string{"interface", family, verb, "route",
+		"prefix=" + r.prefix, "interface=" + strconv.FormatUint(uint64(r.ifIndex), 10)}
+	if r.nextHop.IsValid() {
+		args = append(args, "nexthop="+r.nextHop.String())
+	}
+	if verb == "add" {
+		args = append(args, "metric=0")
+	}
+	return append(args, "store=active")
+}
+
 func setupPlatformAutoRoute(_ context.Context, cfg Config, deviceName string, service *Service) (routeController, error) {
-	prevIfIdx := transport.OutboundInterfaceIndex()
+	prevIf := transport.CurrentOutboundInterface()
 
 	mon, err := netmon.NewMonitor(deviceName)
 	if err != nil {
 		return nil, fmt.Errorf("tun: create windows interface monitor: %w", err)
 	}
 
+	var defaultIf netmon.DefaultInterface
 	if cfg.OutboundInterface != "" {
 		if err := transport.SetOutboundInterface(cfg.OutboundInterface); err != nil {
 			_ = mon.Close()
 			return nil, err
+		}
+		defaultIf.Index = transport.OutboundInterfaceIndex()
+		if cur, curErr := mon.Current(); curErr == nil && cur.Index == defaultIf.Index {
+			defaultIf = cur
 		}
 	} else {
 		cur, curErr := mon.Current()
@@ -44,13 +75,14 @@ func setupPlatformAutoRoute(_ context.Context, cfg Config, deviceName string, se
 			_ = mon.Close()
 			return nil, fmt.Errorf("tun: detect windows default interface: %w", curErr)
 		}
+		defaultIf = cur
 		transport.SetOutboundInterfaceIndex(cur.Index)
 	}
 
 	ctrl := &windowsRouteController{
 		deviceName: deviceName,
 		monitor:    mon,
-		prevIfIdx:  prevIfIdx,
+		prevIf:     prevIf,
 	}
 
 	hasV4, hasV6 := false, false
@@ -77,6 +109,27 @@ func setupPlatformAutoRoute(_ context.Context, cfg Config, deviceName string, se
 				deviceName, "mtu="+strconv.Itoa(cfg.MTU), "store=active").Run()
 			hasV6 = true
 		}
+	}
+
+	// Pin route_exclude_address CIDRs to the physical interface before the
+	// split-default routes, so excluded traffic never enters the TUN.
+	for _, exc := range cfg.RouteExcludeAddress {
+		exc = exc.Masked()
+		route := windowsExcludeRoute{
+			ipv6:    exc.Addr().Is6(),
+			prefix:  exc.String(),
+			ifIndex: defaultIf.Index,
+		}
+		if route.ipv6 {
+			route.nextHop = defaultIf.Gateway6
+		} else {
+			route.nextHop = defaultIf.Gateway4
+		}
+		if out, err := exec.Command("netsh", route.netshArgs("add")...).CombinedOutput(); err != nil {
+			_ = ctrl.Close()
+			return nil, fmt.Errorf("tun: add windows exclude route %s: %w (%s)", exc, err, string(out))
+		}
+		ctrl.excludes = append(ctrl.excludes, route)
 	}
 
 	if hasV4 {
@@ -136,7 +189,10 @@ func (c *windowsRouteController) Close() error {
 		for _, cidr := range c.v6Routes {
 			_ = exec.Command("netsh", "interface", "ipv6", "delete", "route", cidr, c.deviceName, "store=active").Run()
 		}
-		transport.SetOutboundInterfaceIndex(c.prevIfIdx)
+		for _, route := range c.excludes {
+			_ = exec.Command("netsh", route.netshArgs("delete")...).Run()
+		}
+		transport.RestoreOutboundInterface(c.prevIf)
 		c.closeErr = errors.Join(errs...)
 	})
 	return c.closeErr

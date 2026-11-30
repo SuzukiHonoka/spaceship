@@ -20,8 +20,8 @@ type Client struct {
 	// pool grows on demand up to the uint8 ceiling when wrappers reach the native
 	// server stream limit. Zero keeps legacy unpooled behavior unless TUN is
 	// enabled, in which case Apply selects a safe persistent minimum.
-	Mux       uint8         `json:"mux"`
-	EnableTLS bool          `json:"tls"`
+	Mux       uint8 `json:"mux"`
+	EnableTLS bool  `json:"tls"`
 	// TLSFingerprint selects the uTLS ClientHello fingerprint used when TLS is
 	// enabled: "chrome" (default), "firefox", "safari", "edge", "ios",
 	// "randomized", or "none"/"golang" for Go's standard crypto/tls.

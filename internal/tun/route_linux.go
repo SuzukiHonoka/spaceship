@@ -44,6 +44,9 @@ type linuxRouteController struct {
 	autoRedirect *linuxAutoRedirect
 	monitor      netmon.Monitor
 
+	prevOutbound    transport.OutboundInterfaceBinding
+	restoreOutbound bool
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -130,10 +133,13 @@ func setupPlatformAutoRoute(ctx context.Context, cfg Config, deviceName string, 
 	}
 
 	if cfg.OutboundInterface != "" {
+		prev := transport.CurrentOutboundInterface()
 		if err := transport.SetOutboundInterface(cfg.OutboundInterface); err != nil {
 			_ = ctrl.Close()
 			return nil, err
 		}
+		ctrl.prevOutbound = prev
+		ctrl.restoreOutbound = true
 	}
 	if mon, err := netmon.NewMonitor(deviceName); err == nil {
 		if startErr := mon.Start(func(netmon.DefaultInterface) {
@@ -304,6 +310,11 @@ func (c *linuxRouteController) Close() error {
 		}
 		if c.rpFilterSet && c.rpFilterPath != "" {
 			_ = os.WriteFile(c.rpFilterPath, []byte(c.prevRPFilter), 0o644)
+		}
+		if c.restoreOutbound {
+			// Drop the SO_BINDTODEVICE binding this controller installed so
+			// later outbound sockets are not pinned to that interface.
+			transport.RestoreOutboundInterface(c.prevOutbound)
 		}
 		c.closeErr = errors.Join(errs...)
 	})
