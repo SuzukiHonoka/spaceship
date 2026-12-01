@@ -6,10 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
-	"strconv"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -82,10 +83,9 @@ func setupPlatformAutoRoute(ctx context.Context, cfg Config, deviceName string, 
 		}
 	}
 
-	// Relax strict rp_filter (1 -> 2 loose) on the TUN interface so full-cone
-	// UDP replies returning from TUN with arbitrary source IPs are not dropped
-	// by the Linux kernel's reverse-path check.
-	ctrl.relaxRPFilter(deviceName)
+	// Strict reverse-path filtering would drop replies on both sides of the
+	// TUN; see relaxRPFilter.
+	ctrl.relaxRPFilter()
 
 	// Install default routes inside our dedicated policy routing table.
 	if hasV4 {
@@ -163,33 +163,71 @@ func pickAutoRedirectTUNMark(bypassMark uint32) uint32 {
 	return bypassMark ^ 1
 }
 
-func (c *linuxRouteController) relaxRPFilter(ifName string) {
-	effective := 0
-	for _, path := range []string{
-		"/proc/sys/net/ipv4/conf/all/rp_filter",
-		"/proc/sys/net/ipv4/conf/" + ifName + "/rp_filter",
-	} {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		if v, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
-			effective = max(effective, v)
-		}
-	}
-	if effective != 1 {
-		return
-	}
-	ifPath := "/proc/sys/net/ipv4/conf/" + ifName + "/rp_filter"
-	prev, err := os.ReadFile(ifPath)
+// linuxIPv4ConfDir holds the per-interface IPv4 sysctls, including rp_filter.
+const linuxIPv4ConfDir = "/proc/sys/net/ipv4/conf"
+
+// relaxRPFilter switches strict IPv4 reverse-path filtering to loose mode
+// while auto route is active, and Close restores the previous value.
+//
+// Strict mode (rp_filter=1) breaks auto route in two places. Replies to
+// Spaceship's own marked sockets (the server connection and direct egress)
+// arrive on the physical interface, but the kernel validates their source
+// without the socket mark, so the lookup resolves through the TUN table and
+// the packet is dropped. Full-cone UDP replies written into the TUN come from
+// arbitrary sources that main-table routes point elsewhere. Loose mode (2)
+// only requires that the source be routable at all.
+//
+// The kernel applies max(conf/all, conf/<iface>), so writing 2 to conf/all
+// covers every interface, including ones that appear after a network change.
+func (c *linuxRouteController) relaxRPFilter() {
+	prev, changed, err := relaxRPFilterIn(linuxIPv4ConfDir)
 	if err != nil {
+		log.Printf("tun: could not relax strict rp_filter; replies may be dropped: %v", err)
 		return
 	}
-	if err := os.WriteFile(ifPath, []byte("2"), 0o644); err == nil {
-		c.rpFilterPath = ifPath
-		c.prevRPFilter = strings.TrimSpace(string(prev))
-		c.rpFilterSet = true
+	if !changed {
+		return
 	}
+	log.Printf("tun: set net.ipv4.conf.all.rp_filter=2 (was %s) while auto route is active", prev)
+	c.rpFilterPath = filepath.Join(linuxIPv4ConfDir, "all", "rp_filter")
+	c.prevRPFilter = prev
+	c.rpFilterSet = true
+}
+
+// relaxRPFilterIn writes 2 to confDir/all/rp_filter when conf/all or any
+// interface under confDir uses strict mode. It returns the previous conf/all
+// value and whether it changed anything.
+func relaxRPFilterIn(confDir string) (prev string, changed bool, err error) {
+	allPath := filepath.Join(confDir, "all", "rp_filter")
+	raw, err := os.ReadFile(allPath)
+	if err != nil {
+		return "", false, err
+	}
+	prev = strings.TrimSpace(string(raw))
+	if prev == "2" {
+		return prev, false, nil
+	}
+	strict := prev == "1"
+	if !strict {
+		entries, err := os.ReadDir(confDir)
+		if err != nil {
+			return prev, false, err
+		}
+		for _, entry := range entries {
+			v, err := os.ReadFile(filepath.Join(confDir, entry.Name(), "rp_filter"))
+			if err == nil && strings.TrimSpace(string(v)) == "1" {
+				strict = true
+				break
+			}
+		}
+	}
+	if !strict {
+		return prev, false, nil
+	}
+	if err := os.WriteFile(allPath, []byte("2"), 0o644); err != nil {
+		return prev, false, err
+	}
+	return prev, true, nil
 }
 
 func (c *linuxRouteController) addRule(rule *netlink.Rule) error {

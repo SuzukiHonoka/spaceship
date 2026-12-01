@@ -99,7 +99,7 @@ func TestProxyUDPRejectsRouteThatCannotCarryUDP(t *testing.T) {
 		LocalAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 20}),
 		LocalPort:    443,
 	}
-	err := service.proxyUDP(newTestUDPSession(t), pipeTUNSide(conn), id)
+	err := service.proxyUDP(newTestUDPSession(t), pipeTUNSide(conn), id, nil)
 	if err == nil || !strings.Contains(err.Error(), "does not support UDP") {
 		t.Fatalf("proxyUDP() error = %v, want unsupported UDP", err)
 	}
@@ -125,7 +125,7 @@ func TestProxyUDPReportsRouteLookupFailure(t *testing.T) {
 		LocalAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 20}),
 		LocalPort:    443,
 	}
-	if err := service.proxyUDP(newTestUDPSession(t), pipeTUNSide(conn), id); !errors.Is(err, wantErr) {
+	if err := service.proxyUDP(newTestUDPSession(t), pipeTUNSide(conn), id, nil); !errors.Is(err, wantErr) {
 		t.Fatalf("proxyUDP() error = %v, want wrapping %v", err, wantErr)
 	}
 }

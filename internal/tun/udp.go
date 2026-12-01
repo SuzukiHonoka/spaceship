@@ -109,12 +109,18 @@ func (s *Service) handleGeneralUDPPacket(id stack.TransportEndpointID, pkt *stac
 		if handled, ok := s.udpNAT.handlePacket(id, pkt, destination, route, route.String(), flow, name); handled {
 			return ok
 		}
-		// Route does not support PacketSessionDialer; close it and fall back to
-		// the 4-tuple path (which dials via PacketDialer).
-		_ = route.Close()
+		// The route has no PacketSessionDialer, or its egress is in legacy
+		// fallback. Hand the route to the 4-tuple path: routing again by IP
+		// there would drop a QUIC SNI decision and could send a flow that a
+		// domain rule proxies (or blocks) out of another egress.
+		return s.handleLegacyUDPPacket(id, pkt, route)
 	}
 
-	return s.handleLegacyUDPPacket(id, pkt)
+	route, _, err := s.resolveUDPRoute(destination, pkt.Data().AsRange().ToSlice(), "", false)
+	if err != nil {
+		return false
+	}
+	return s.handleLegacyUDPPacket(id, pkt, route)
 }
 
 // resolveUDPRoute selects the egress for a UDP flow headed to destination.
@@ -153,17 +159,20 @@ func (s *Service) resolveUDPRoute(
 	return route, name, nil
 }
 
-// handleLegacyUDPPacket opens one 4-tuple session for id. Later datagrams for
-// that 4-tuple are delivered to the gVisor endpoint created here, not to this
-// function.
-func (s *Service) handleLegacyUDPPacket(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+// handleLegacyUDPPacket opens one 4-tuple session for id over route, which the
+// first datagram already selected (including any QUIC SNI decision). It owns
+// route from here on. Later datagrams for that 4-tuple are delivered to the
+// gVisor endpoint created here, not to this function.
+func (s *Service) handleLegacyUDPPacket(id stack.TransportEndpointID, pkt *stack.PacketBuffer, route transport.Transport) bool {
 	session, admitted := s.admitUDPSession(id)
 	if !admitted {
+		utils.Close(route)
 		return false
 	}
 	if session == nil {
 		// A duplicate first packet raced endpoint registration. The live
 		// session owns the 4-tuple; do not open another or ICMP-reject it.
+		utils.Close(route)
 		return true
 	}
 
@@ -173,6 +182,7 @@ func (s *Service) handleLegacyUDPPacket(id stack.TransportEndpointID, pkt *stack
 	endpoint, udpErr := request.CreateEndpoint(&waitQueue)
 	cloned.DecRef()
 	if udpErr != nil {
+		utils.Close(route)
 		s.finishUDPSession(session)
 		return false
 	}
@@ -182,7 +192,7 @@ func (s *Service) handleLegacyUDPPacket(id stack.TransportEndpointID, pkt *stack
 	go func() {
 		defer s.finishUDPSession(session)
 		defer utils.Close(conn)
-		if err := s.proxyUDP(session, tun, id); err != nil &&
+		if err := s.proxyUDP(session, tun, id, route); err != nil &&
 			!errors.Is(err, context.Canceled) &&
 			!errors.Is(err, io.EOF) &&
 			!errors.Is(err, net.ErrClosed) {
@@ -400,17 +410,23 @@ func routePacketReader(packet net.PacketConn) func(time.Time) ([]byte, func(), e
 // proxyUDP forwards one connected gVisor UDP flow through the route's packet
 // transport. A route that cannot carry UDP fails the flow the same way a TCP
 // route lookup failure does: the error is returned, the route is closed, and
-// the session ends.
-func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.TransportEndpointID) error {
+// the session ends. proxyUDP owns route; a nil route is looked up by the
+// destination IP.
+func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.TransportEndpointID, route transport.Transport) error {
+	if route != nil {
+		defer utils.Close(route)
+	}
 	destination, err := endpointAddress(id.LocalAddress, id.LocalPort)
 	if err != nil {
 		return err
 	}
-	route, err := s.routeUDP(destination.Addr().String())
-	if err != nil {
-		return fmt.Errorf("route %s: %w", destination, err)
+	if route == nil {
+		route, err = s.routeUDP(destination.Addr().String())
+		if err != nil {
+			return fmt.Errorf("route %s: %w", destination, err)
+		}
+		defer utils.Close(route)
 	}
-	defer utils.Close(route)
 
 	network := "udp4"
 	if destination.Addr().Is6() {
