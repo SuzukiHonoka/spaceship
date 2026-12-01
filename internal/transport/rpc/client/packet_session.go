@@ -153,7 +153,7 @@ func (c *Client) DialPacketSession(
 
 	localAddr := net.Addr(zeroUDPAddr)
 	if ip, ok := netip.AddrFromSlice(accepted.GetIp()); ok && accepted.GetPort() <= 65535 {
-		localAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip.Unmap(), uint16(accepted.GetPort())))
+		localAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip.Unmap(), uint16(accepted.GetPort()))) // #nosec G115 -- bounded to <= 65535 above
 	}
 	return newRPCPacketSession(ctx, stream, cancel, localAddr), nil
 }

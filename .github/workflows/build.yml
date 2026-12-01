@@ -44,6 +44,17 @@ jobs:
       - name: Go Vet
         run: go vet ./...
 
+      - name: Staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+
+      - name: gosec
+        run: go run github.com/securego/gosec/v2/cmd/gosec@latest -exclude-generated -exclude-dir=scripts/e2e ./...
+
       - name: Unit and race tests
         run: go test -count=1 -race ./...
 

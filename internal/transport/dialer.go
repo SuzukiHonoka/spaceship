@@ -57,7 +57,7 @@ func SetOutboundInterface(name string) error {
 	}
 	n := iface.Name
 	outboundIfName.Store(&n)
-	outboundIfIndex.Store(uint32(iface.Index))
+	outboundIfIndex.Store(uint32(iface.Index)) // #nosec G115 -- OS interface index is positive and fits in uint32
 	return nil
 }
 

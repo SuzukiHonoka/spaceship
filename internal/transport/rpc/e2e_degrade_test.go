@@ -652,7 +652,7 @@ func TestEndToEnd_DegradedReplacementUsesFreshTLSHandshake(t *testing.T) {
 		t.Fatal(err)
 	}
 	observingCreds := &observingTLSCreds{
-		inner: credentials.NewTLS(tlsCfg),
+		TransportCredentials: credentials.NewTLS(tlsCfg),
 		onHandshake: func(didResume bool) {
 			hsMu.Lock()
 			handshakes = append(handshakes, didResume)
@@ -734,16 +734,12 @@ func TestEndToEnd_DegradedReplacementUsesFreshTLSHandshake(t *testing.T) {
 }
 
 type observingTLSCreds struct {
-	inner       credentials.TransportCredentials
+	credentials.TransportCredentials
 	onHandshake func(didResume bool)
 }
 
-func (o *observingTLSCreds) ClientHandshake(ctx context.Context, auth string, raw net.Conn) (net.Conn, credentials.AuthInfo, error) {
-	return o.inner.ClientHandshake(ctx, auth, raw)
-}
-
 func (o *observingTLSCreds) ServerHandshake(raw net.Conn) (net.Conn, credentials.AuthInfo, error) {
-	conn, info, err := o.inner.ServerHandshake(raw)
+	conn, info, err := o.TransportCredentials.ServerHandshake(raw)
 	if err == nil {
 		if tlsInfo, ok := info.(credentials.TLSInfo); ok && o.onHandshake != nil {
 			o.onHandshake(tlsInfo.State.DidResume)
@@ -752,8 +748,6 @@ func (o *observingTLSCreds) ServerHandshake(raw net.Conn) (net.Conn, credentials
 	return conn, info, err
 }
 
-func (o *observingTLSCreds) Info() credentials.ProtocolInfo { return o.inner.Info() }
 func (o *observingTLSCreds) Clone() credentials.TransportCredentials {
-	return &observingTLSCreds{inner: o.inner.Clone(), onHandshake: o.onHandshake}
+	return &observingTLSCreds{TransportCredentials: o.TransportCredentials.Clone(), onHandshake: o.onHandshake}
 }
-func (o *observingTLSCreds) OverrideServerName(s string) error { return o.inner.OverrideServerName(s) }

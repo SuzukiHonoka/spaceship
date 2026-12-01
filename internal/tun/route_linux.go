@@ -199,7 +199,7 @@ func (c *linuxRouteController) relaxRPFilter() {
 // value and whether it changed anything.
 func relaxRPFilterIn(confDir string) (prev string, changed bool, err error) {
 	allPath := filepath.Join(confDir, "all", "rp_filter")
-	raw, err := os.ReadFile(allPath)
+	raw, err := os.ReadFile(allPath) // #nosec G304 -- reading sysctl rp_filter under confDir
 	if err != nil {
 		return "", false, err
 	}
@@ -214,7 +214,7 @@ func relaxRPFilterIn(confDir string) (prev string, changed bool, err error) {
 			return prev, false, err
 		}
 		for _, entry := range entries {
-			v, err := os.ReadFile(filepath.Join(confDir, entry.Name(), "rp_filter"))
+			v, err := os.ReadFile(filepath.Join(confDir, entry.Name(), "rp_filter")) // #nosec G304 -- reading sysctl rp_filter under confDir
 			if err == nil && strings.TrimSpace(string(v)) == "1" {
 				strict = true
 				break
@@ -224,7 +224,7 @@ func relaxRPFilterIn(confDir string) (prev string, changed bool, err error) {
 	if !strict {
 		return prev, false, nil
 	}
-	if err := os.WriteFile(allPath, []byte("2"), 0o644); err != nil {
+	if err := os.WriteFile(allPath, []byte("2"), 0o600); err != nil {
 		return prev, false, err
 	}
 	return prev, true, nil
@@ -347,7 +347,7 @@ func (c *linuxRouteController) Close() error {
 			}
 		}
 		if c.rpFilterSet && c.rpFilterPath != "" {
-			_ = os.WriteFile(c.rpFilterPath, []byte(c.prevRPFilter), 0o644)
+			_ = os.WriteFile(c.rpFilterPath, []byte(c.prevRPFilter), 0o600)
 		}
 		if c.restoreOutbound {
 			// Drop the SO_BINDTODEVICE binding this controller installed so

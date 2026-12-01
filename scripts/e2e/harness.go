@@ -76,13 +76,6 @@ func (p *proc) shutdown() {
 	_, _ = p.stop(5 * time.Second)
 }
 
-func (p *proc) kill() {
-	if p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
-		_, _ = p.cmd.Process.Wait()
-	}
-}
-
 func (p *proc) tail(n int) string {
 	b, err := os.ReadFile(p.log)
 	if err != nil {

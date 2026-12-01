@@ -79,14 +79,6 @@ func getQueue() *ConnQueue {
 	return queuePtr.Load()
 }
 
-func setupGrpcCredential(tlsEnabled bool, hostName, tlsFingerprint string, customCA ...string) (credentials.TransportCredentials, error) {
-	factory, err := newCredentialFactory(tlsEnabled, hostName, tlsFingerprint, customCA...)
-	if err != nil {
-		return nil, err
-	}
-	return factory(false), nil
-}
-
 // newCredentialFactory parses the TLS/uTLS configuration and loads CA bundles
 // once, returning a per-wrapper credential builder. When fresh is true, TLS
 // session ticket caching is disabled so a replacement TCP connection performs a

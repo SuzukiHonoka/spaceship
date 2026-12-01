@@ -236,3 +236,10 @@ func waitInterfaceGone(name string, timeout time.Duration) error {
 	}
 	return fmt.Errorf("%s still present", name)
 }
+
+func (p *proc) kill() {
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+		_, _ = p.cmd.Process.Wait()
+	}
+}

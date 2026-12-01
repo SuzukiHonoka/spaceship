@@ -43,7 +43,7 @@ func openTUNDevice(cfg Config, closed func(error)) (openedDevice, error) {
 		if err != nil {
 			return openedDevice{}, err
 		}
-		if err := configureDarwinInterface(name, uint32(cfg.MTU)); err != nil {
+		if err := configureDarwinInterface(name, uint32(cfg.MTU)); err != nil { // #nosec G115 -- MTU is validated in Config.Validate
 			_ = unix.Close(fd)
 			return openedDevice{}, err
 		}
@@ -75,7 +75,7 @@ func openTUNDevice(cfg Config, closed func(error)) (openedDevice, error) {
 		return openedDevice{}, err
 	}
 
-	mtu := uint32(cfg.MTU)
+	mtu := uint32(cfg.MTU) // #nosec G115 -- MTU is validated in Config.Validate
 	ep := newPacketEndpoint(dev, mtu, closed)
 	return openedDevice{
 		endpoint: ep,
@@ -143,12 +143,12 @@ func configureDarwinInterface(name string, mtu uint32) error {
 
 	var mtuReq unix.IfreqMTU
 	copy(mtuReq.Name[:], name)
-	mtuReq.MTU = int32(mtu)
+	mtuReq.MTU = int32(mtu) // #nosec G115 -- MTU is validated in Config.Validate
 	if err := unix.IoctlSetIfreqMTU(fd, &mtuReq); err != nil {
 		return fmt.Errorf("tun: set %s mtu to %d: %w", name, mtu, err)
 	}
 
-	if out, err := exec.Command("ifconfig", name, "up").CombinedOutput(); err != nil {
+	if out, err := exec.Command("ifconfig", name, "up").CombinedOutput(); err != nil { // #nosec G204 -- fixed ifconfig binary with kernel utun name
 		return fmt.Errorf("tun: bring %s up: %w (%s)", name, err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -186,8 +186,8 @@ func newDarwinUTUNDevice(fd int) (*darwinUTUNDevice, error) {
 	unix.CloseOnExec(kq)
 
 	changes := []unix.Kevent_t{
-		{Ident: uint64(fd), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD},
-		{Ident: uint64(pipeFDs[0]), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD},
+		{Ident: uint64(fd), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD},         // #nosec G115 -- OS file descriptor is non-negative
+		{Ident: uint64(pipeFDs[0]), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD}, // #nosec G115 -- OS file descriptor is non-negative
 	}
 	if _, err := unix.Kevent(kq, changes, nil, nil); err != nil {
 		_ = unix.Close(kq)
@@ -238,8 +238,8 @@ func (d *darwinUTUNDevice) ReadPacket(buf []byte) (int, error) {
 			}
 			return 0, kErr
 		}
-		for i := range nev {
-			if int(events[i].Ident) == d.stopR {
+		for _, ev := range events[:min(nev, len(events))] {
+			if ev.Ident == uint64(d.stopR) { // #nosec G115 -- OS file descriptor is non-negative
 				return 0, errDeviceClosed
 			}
 		}

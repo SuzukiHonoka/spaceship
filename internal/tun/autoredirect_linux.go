@@ -57,10 +57,10 @@ func startLinuxAutoRedirect(
 	// PREROUTING, so the listener must accept every address and both families,
 	// independent of the TUN's own addresses. input_guard rejects connections
 	// to this port that were not redirected.
-	ln, err := net.Listen("tcp", ":0")
+	ln, err := net.Listen("tcp", ":0") // #nosec G102 -- REDIRECT requires wildcard bind; input_guard drops non-redirected traffic
 	if err != nil {
 		// IPv6 unavailable in this kernel: fall back to an IPv4 wildcard.
-		ln, err = net.Listen("tcp4", "0.0.0.0:0")
+		ln, err = net.Listen("tcp4", "0.0.0.0:0") // #nosec G102 -- REDIRECT requires wildcard bind; input_guard drops non-redirected traffic
 		if err != nil {
 			return nil, fmt.Errorf("tun: auto_redirect bind listener: %w", err)
 		}

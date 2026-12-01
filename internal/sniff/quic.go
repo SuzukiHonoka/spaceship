@@ -89,18 +89,18 @@ func QUICServerName(pkt []byte) string {
 	pos += scidLen
 
 	tokenLen, n := readQUICVarint(pkt[pos:])
-	if n == 0 || tokenLen > uint64(len(pkt)-pos-n) {
+	if n == 0 || tokenLen > uint64(len(pkt)-pos-n) { // #nosec G115 -- pos+n <= len(pkt) because readQUICVarint checks len(b) >= n
 		return ""
 	}
-	pos += n + int(tokenLen)
+	pos += n + int(tokenLen) // #nosec G115 -- tokenLen <= len(pkt)-pos-n above
 
 	payloadLen, n := readQUICVarint(pkt[pos:])
-	if n == 0 || payloadLen < 4+quicGCMTagSize || payloadLen > uint64(len(pkt)-pos-n) {
+	if n == 0 || payloadLen < 4+quicGCMTagSize || payloadLen > uint64(len(pkt)-pos-n) { // #nosec G115 -- pos+n <= len(pkt)
 		return ""
 	}
 	pos += n
 	pnOffset := pos
-	packetEnd := pnOffset + int(payloadLen)
+	packetEnd := pnOffset + int(payloadLen) // #nosec G115 -- payloadLen <= len(pkt)-pos above
 
 	// Header protection sample is 16 bytes starting 4 bytes after pnOffset.
 	if pnOffset+4+16 > packetEnd {
@@ -127,7 +127,7 @@ func QUICServerName(pkt []byte) string {
 	aad[0] = firstByte
 	var pn uint64
 	for i := range pnLen {
-		b := pkt[pnOffset+i] ^ mask[1+i]
+		b := pkt[pnOffset+i] ^ mask[1+i] // #nosec G602 -- pnLen is 1..4, mask is 16 bytes, pnOffset+pnLen <= len(pkt)
 		aad[pnOffset+i] = b
 		pn = (pn << 8) | uint64(b)
 	}
@@ -135,7 +135,7 @@ func QUICServerName(pkt []byte) string {
 	var nonce [12]byte
 	copy(nonce[:], iv)
 	for i := range 8 {
-		nonce[11-i] ^= byte(pn >> (8 * i))
+		nonce[11-i] ^= byte((pn >> (8 * i)) & 0xff)
 	}
 
 	block, err := aes.NewCipher(key)
@@ -176,8 +176,8 @@ func hkdfExpandLabel(secret []byte, label string, length int) []byte {
 	const prefix = "tls13 "
 	fullLen := len(prefix) + len(label)
 	info := make([]byte, 2+1+fullLen+1)
-	binary.BigEndian.PutUint16(info[:2], uint16(length))
-	info[2] = byte(fullLen)
+	binary.BigEndian.PutUint16(info[:2], uint16(length)) // #nosec G115 -- RFC 8446 HKDF output length is a small constant (12..32)
+	info[2] = byte(fullLen)                              // #nosec G115 -- RFC 8446 label length is a small constant
 	copy(info[3:], prefix)
 	copy(info[3+len(prefix):], label)
 	info[3+fullLen] = 0 // empty context
@@ -209,14 +209,11 @@ func appendQUICVarint(dst []byte, v uint64) []byte {
 	case v < (1 << 6):
 		return append(dst, byte(v))
 	case v < (1 << 14):
-		return append(dst, byte(0x40|(v>>8)), byte(v))
+		return binary.BigEndian.AppendUint16(dst, uint16(v)|0x4000) // #nosec G115 -- v < 1<<14
 	case v < (1 << 30):
-		return append(dst, byte(0x80|(v>>24)), byte(v>>16), byte(v>>8), byte(v))
+		return binary.BigEndian.AppendUint32(dst, uint32(v)|0x80000000) // #nosec G115 -- v < 1<<30
 	default:
-		return append(dst,
-			byte(0xc0|(v>>56)), byte(v>>48), byte(v>>40), byte(v>>32),
-			byte(v>>24), byte(v>>16), byte(v>>8), byte(v),
-		)
+		return binary.BigEndian.AppendUint64(dst, v|0xc000000000000000)
 	}
 }
 
@@ -256,7 +253,7 @@ func reassembleQUICCrypto(payload []byte) []byte {
 			}
 			pos += n
 			length, n := readQUICVarint(payload[pos:])
-			if n == 0 || length > uint64(len(payload)-pos-n) {
+			if n == 0 || length > uint64(len(payload)-pos-n) { // #nosec G115 -- pos+n <= len(payload)
 				return nil
 			}
 			pos += n
@@ -267,16 +264,19 @@ func reassembleQUICCrypto(payload []byte) []byte {
 			if off == 0 {
 				hasZero = true
 			}
-			if int(end) > len(assembled) {
-				grown := make([]byte, int(end))
+			offInt := int(off)    // #nosec G115 -- off <= end <= quicMaxCryptoBuffer
+			endInt := int(end)    // #nosec G115 -- end <= quicMaxCryptoBuffer
+			lenInt := int(length) // #nosec G115 -- length <= end <= quicMaxCryptoBuffer
+			if endInt > len(assembled) {
+				grown := make([]byte, endInt)
 				copy(grown, assembled)
 				assembled = grown
 			}
-			copy(assembled[int(off):int(end)], payload[pos:pos+int(length)])
-			if int(end) > maxEnd {
-				maxEnd = int(end)
+			copy(assembled[offInt:endInt], payload[pos:pos+lenInt])
+			if endInt > maxEnd {
+				maxEnd = endInt
 			}
-			pos += int(length)
+			pos += lenInt
 		default:
 			// Unknown/unsupported frame inside Initial payload: stop parsing.
 			if hasZero {
@@ -342,9 +342,9 @@ func BuildQUICInitial(serverName string, version uint32) ([]byte, error) {
 	var hdr []byte
 	hdr = append(hdr, firstByte)
 	hdr = binary.BigEndian.AppendUint32(hdr, version)
-	hdr = append(hdr, byte(len(dcid)))
+	hdr = append(hdr, byte(len(dcid))) // #nosec G115 -- QUIC CID length is <= 20 bytes
 	hdr = append(hdr, dcid...)
-	hdr = append(hdr, byte(len(scid)))
+	hdr = append(hdr, byte(len(scid))) // #nosec G115 -- QUIC CID length is <= 20 bytes
 	hdr = append(hdr, scid...)
 	hdr = appendQUICVarint(hdr, 0) // token length = 0
 	payloadLen := uint64(pnLen + len(plaintext) + quicGCMTagSize)

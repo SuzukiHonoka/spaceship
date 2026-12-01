@@ -65,13 +65,13 @@ func setupPlatformAutoRoute(_ context.Context, cfg Config, deviceName string, se
 			if !prefix.Contains(peer) {
 				peer = addr
 			}
-			if out, err := exec.Command("ifconfig", deviceName, "inet", addr.String(), peer.String(), "up").CombinedOutput(); err != nil {
+			if out, err := exec.Command("ifconfig", deviceName, "inet", addr.String(), peer.String(), "up").CombinedOutput(); err != nil { // #nosec G204 -- fixed ifconfig binary with validated interface and netip args
 				_ = ctrl.Close()
 				return nil, fmt.Errorf("tun: ifconfig %s %s: %w (%s)", deviceName, prefix, err, string(out))
 			}
 			hasV4 = true
 		} else if addr.Is6() {
-			if out, err := exec.Command("ifconfig", deviceName, "inet6", prefix.String(), "up").CombinedOutput(); err != nil {
+			if out, err := exec.Command("ifconfig", deviceName, "inet6", prefix.String(), "up").CombinedOutput(); err != nil { // #nosec G204 -- fixed ifconfig binary with validated interface and netip args
 				_ = ctrl.Close()
 				return nil, fmt.Errorf("tun: ifconfig %s %s: %w (%s)", deviceName, prefix, err, string(out))
 			}
@@ -129,7 +129,7 @@ func setupPlatformAutoRoute(_ context.Context, cfg Config, deviceName string, se
 }
 
 func runDarwinRoute(args ...string) error {
-	out, err := exec.Command("route", append([]string{"-n"}, args...)...).CombinedOutput()
+	out, err := exec.Command("route", append([]string{"-n"}, args...)...).CombinedOutput() // #nosec G204 -- fixed route binary with validated CIDR/interface args
 	if err != nil {
 		return fmt.Errorf("%w (%s)", err, string(out))
 	}

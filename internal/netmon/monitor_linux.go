@@ -113,7 +113,7 @@ func detectLinuxDefaultInterface(excludeTUN string) (DefaultInterface, error) {
 			gw = netip.AddrFrom4([4]byte{raw[3], raw[2], raw[1], raw[0]})
 		}
 		return DefaultInterface{
-			Index:    uint32(ifc.Index),
+			Index:    uint32(ifc.Index), // #nosec G115 -- OS interface index is positive and fits in uint32
 			Name:     ifc.Name,
 			Gateway4: gw,
 		}, nil

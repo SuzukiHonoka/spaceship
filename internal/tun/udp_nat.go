@@ -629,6 +629,9 @@ func (s *Service) writeUDPBack(
 	if s.stack == nil {
 		return errors.New("tun: netstack is nil")
 	}
+	if len(payload) > math.MaxUint16-header.UDPMinimumSize {
+		return fmt.Errorf("tun: UDP reply payload too large (%d bytes)", len(payload))
+	}
 	route, tcpErr := s.stack.FindRoute(s.nicID, srcAddr, dstAddr, netProto, false)
 	if tcpErr != nil {
 		return fmt.Errorf("tun: find route for UDP reply: %s", tcpErr)
@@ -643,7 +646,7 @@ func (s *Service) writeUDPBack(
 
 	pkt.TransportProtocolNumber = header.UDPProtocolNumber
 	udpHdr := header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize))
-	pLen := uint16(pkt.Size())
+	pLen := uint16(pkt.Size()) // #nosec G115 -- payload+UDPMinimumSize is bounded to math.MaxUint16 above
 	udpHdr.Encode(&header.UDPFields{
 		SrcPort: srcPort,
 		DstPort: dstPort,

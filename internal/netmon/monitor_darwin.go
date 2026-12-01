@@ -76,8 +76,8 @@ func (m *darwinMonitor) Start(onChange func(DefaultInterface)) error {
 	}
 	unix.CloseOnExec(kq)
 	changes := []unix.Kevent_t{
-		{Ident: uint64(fd), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD},
-		{Ident: uint64(pipeFDs[0]), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD},
+		{Ident: uint64(fd), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD},         // #nosec G115 -- OS file descriptor is non-negative
+		{Ident: uint64(pipeFDs[0]), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD}, // #nosec G115 -- OS file descriptor is non-negative
 	}
 	if _, err := unix.Kevent(kq, changes, nil, nil); err != nil {
 		_ = unix.Close(kq)
@@ -115,11 +115,11 @@ func (m *darwinMonitor) watchLoop(onChange func(DefaultInterface)) {
 			return
 		}
 		routeChanged := false
-		for i := range n {
-			if int(events[i].Ident) == m.stopR {
+		for _, ev := range events[:min(n, len(events))] {
+			if ev.Ident == uint64(m.stopR) { // #nosec G115 -- OS file descriptor is non-negative
 				return
 			}
-			if int(events[i].Ident) == m.routeFD {
+			if ev.Ident == uint64(m.routeFD) { // #nosec G115 -- OS file descriptor is non-negative
 				for {
 					rn, rErr := unix.Read(m.routeFD, buf)
 					if rn <= 0 || rErr != nil {
@@ -207,6 +207,7 @@ func detectDarwinDefaultInterface(excludeTUN string) (DefaultInterface, error) {
 			continue
 		}
 
+		idx := uint32(ifc.Index) // #nosec G115 -- OS interface index is positive and fits in uint32
 		switch dst := rm.Addrs[syscall.RTAX_DST].(type) {
 		case *route.Inet4Addr:
 			if dst.IP != [4]byte{} {
@@ -217,10 +218,10 @@ func detectDarwinDefaultInterface(excludeTUN string) (DefaultInterface, error) {
 				continue
 			}
 			if best.Index == 0 {
-				best.Index = uint32(ifc.Index)
+				best.Index = idx
 				best.Name = ifc.Name
 			}
-			if uint32(ifc.Index) == best.Index && !best.Gateway4.IsValid() {
+			if idx == best.Index && !best.Gateway4.IsValid() {
 				best.Gateway4 = netip.AddrFrom4(gw.IP)
 			}
 		case *route.Inet6Addr:
@@ -232,10 +233,10 @@ func detectDarwinDefaultInterface(excludeTUN string) (DefaultInterface, error) {
 				continue
 			}
 			if best.Index == 0 {
-				best.Index = uint32(ifc.Index)
+				best.Index = idx
 				best.Name = ifc.Name
 			}
-			if uint32(ifc.Index) == best.Index && !best.Gateway6.IsValid() {
+			if idx == best.Index && !best.Gateway6.IsValid() {
 				best.Gateway6 = netip.AddrFrom16(gw.IP)
 			}
 		}

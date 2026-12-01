@@ -3,10 +3,16 @@
 package main
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -171,4 +177,43 @@ func runRedirectChecks(bin, workDir string) {
 		fail("second redirected round trip: %v\n%s", err, client.tail(25))
 	}
 	fmt.Println("  redirect child: listener still healthy after a second capture")
+}
+
+// plainRoundTrip echoes a checksummed payload over an ordinary TCP connection,
+// with no proxy protocol in front of it. Transparent capture is invisible to
+// the client by definition, so the connection must be made exactly as an
+// unaware application would make it.
+func plainRoundTrip(target string, size int) error {
+	payload := make([]byte, size)
+	if _, err := rand.Read(payload); err != nil {
+		return err
+	}
+	want := sha256.Sum256(payload)
+
+	c, err := net.DialTimeout("tcp", target, 10*time.Second)
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(60 * time.Second))
+
+	got := sha256.New()
+	var wg sync.WaitGroup
+	var readErr error
+	wg.Go(func() {
+		if _, err := io.CopyN(got, c, int64(size)); err != nil {
+			readErr = fmt.Errorf("read back: %w", err)
+		}
+	})
+	if _, err := c.Write(payload); err != nil {
+		return fmt.Errorf("write: %w", err)
+	}
+	wg.Wait()
+	if readErr != nil {
+		return readErr
+	}
+	if !bytes.Equal(got.Sum(nil), want[:]) {
+		return fmt.Errorf("payload corrupted: checksum mismatch over %d bytes", size)
+	}
+	return nil
 }

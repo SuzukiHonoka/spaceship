@@ -322,7 +322,7 @@ func (m *healthMonitor) updateWrapperMetrics(now time.Time, w *ConnWrapper, snap
 	if bad {
 		st.lastBadReason = reason
 		st.strikes++
-		w.degradedStrikes.Store(int32(st.strikes))
+		w.degradedStrikes.Store(int32(st.strikes)) // #nosec G115 -- strikes is a small non-negative tick counter
 		return
 	}
 
@@ -333,7 +333,7 @@ func (m *healthMonitor) updateWrapperMetrics(now time.Time, w *ConnWrapper, snap
 	if hasActivity || hasRetrans {
 		if st.strikes > 0 {
 			st.strikes--
-			w.degradedStrikes.Store(int32(st.strikes))
+			w.degradedStrikes.Store(int32(st.strikes)) // #nosec G115 -- strikes is a small non-negative tick counter
 		}
 		if st.strikes == 0 {
 			st.lastBadReason = ""
