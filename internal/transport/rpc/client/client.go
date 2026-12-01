@@ -30,10 +30,10 @@ import (
 const TransportName = "rpc"
 
 var (
-	clientMu     sync.Mutex
-	uuidPtr      atomic.Pointer[string]
-	queuePtr     atomic.Pointer[ConnQueue]
-	poolPolicy   atomic.Pointer[PoolPolicy]
+	clientMu   sync.Mutex
+	uuidPtr    atomic.Pointer[string]
+	queuePtr   atomic.Pointer[ConnQueue]
+	poolPolicy atomic.Pointer[PoolPolicy]
 )
 
 type Client struct {

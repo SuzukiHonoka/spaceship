@@ -115,11 +115,11 @@ type connTracker struct {
 	// for Proxy streams on the current TCP generation. Measured once per stream
 	// (rate-limited) rather than via grpc.WithStatsHandler so data-plane chunks
 	// pay zero per-message allocations.
-	headerRTTGen       atomic.Uint64
-	headerRTTNs        atomic.Int64
-	headerRTTSamples   atomic.Uint64
-	headerRTTAtNs      atomic.Int64
-	headerProbeLastNs  atomic.Int64
+	headerRTTGen        atomic.Uint64
+	headerRTTNs         atomic.Int64
+	headerRTTSamples    atomic.Uint64
+	headerRTTAtNs       atomic.Int64
+	headerProbeLastNs   atomic.Int64
 	headerProbeInFlight atomic.Bool
 
 	// nowFn overrides wall-clock reads in tests; nil uses time.Now.
