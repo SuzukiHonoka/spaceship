@@ -184,9 +184,7 @@ func (m *udpNATManager) recordFlowLocked(flow udpNATFlowKey, egressClass, name s
 	m.flows[flow] = f
 }
 
-func (m *udpNATManager) inLegacyFallback(egressClass string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *udpNATManager) inLegacyFallbackLocked(egressClass string) bool {
 	until, ok := m.legacyUntil[egressClass]
 	if !ok {
 		return false
@@ -196,6 +194,12 @@ func (m *udpNATManager) inLegacyFallback(egressClass string) bool {
 		return false
 	}
 	return true
+}
+
+func (m *udpNATManager) inLegacyFallback(egressClass string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.inLegacyFallbackLocked(egressClass)
 }
 
 func (m *udpNATManager) markLegacyFallback(egressClass string) {
@@ -227,7 +231,8 @@ func (m *udpNATManager) sessionKey(
 
 // enqueueExisting hands payload to an already-running session for the pinned
 // egress without resolving a route. It reports false when no such session
-// exists (the caller then routes and creates one).
+// exists or when the egress has fallen back to legacy 4-tuple UDP (the caller
+// then routes and opens the appropriate path).
 func (m *udpNATManager) enqueueExisting(
 	id stack.TransportEndpointID,
 	destination netip.AddrPort,
@@ -239,15 +244,20 @@ func (m *udpNATManager) enqueueExisting(
 		return false
 	}
 	m.mu.Lock()
-	sess, exists := m.sessions[key]
-	if exists {
-		m.lru.MoveToFront(sess.lruElem)
-	}
-	m.mu.Unlock()
-	if !exists {
+	if m.inLegacyFallbackLocked(egressClass) {
+		m.mu.Unlock()
 		return false
 	}
+	sess, exists := m.sessions[key]
+	if !exists {
+		m.mu.Unlock()
+		return false
+	}
+	m.lru.MoveToFront(sess.lruElem)
+	// Enqueue while holding m.mu so a concurrent markLegacyFallback +
+	// relayViaLegacyFallback drain cannot miss a datagram accepted here.
 	m.enqueue(sess, destination, payload)
+	m.mu.Unlock()
 	return true
 }
 
@@ -298,7 +308,13 @@ func (m *udpNATManager) handlePacket(
 		family = "udp6"
 	}
 
-	sess, created, admitted := m.getOrCreateSession(key, id, pkt.NetworkProtocolNumber, family, flow, name)
+	sess, created, admitted, fallback := m.getOrCreateSession(
+		key, id, pkt.NetworkProtocolNumber, family, flow, name,
+		destination, pkt.Data().AsRange().ToSlice(),
+	)
+	if fallback {
+		return false, false
+	}
 	if !admitted {
 		_ = route.Close()
 		return true, false
@@ -308,8 +324,6 @@ func (m *udpNATManager) handlePacket(
 	} else {
 		go m.runSession(sess, route, sessionDialer)
 	}
-
-	m.enqueue(sess, destination, pkt.Data().AsRange().ToSlice())
 	return true, true
 }
 
@@ -320,21 +334,30 @@ func (m *udpNATManager) getOrCreateSession(
 	family string,
 	flow udpNATFlowKey,
 	name string,
-) (sess *udpNATSession, created bool, admitted bool) {
+	destination netip.AddrPort,
+	payload []byte,
+) (sess *udpNATSession, created bool, admitted bool, fallback bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.inLegacyFallbackLocked(key.egressClass) {
+		return nil, false, false, true
+	}
 
 	if existing, exists := m.sessions[key]; exists {
 		m.lru.MoveToFront(existing.lruElem)
 		m.recordFlowLocked(flow, key.egressClass, name)
-		return existing, false, true
+		m.enqueue(existing, destination, payload)
+		return existing, false, true, false
 	}
 
 	s := m.service
 	if tryAcquireSlot(s.udpSessionSlots) {
 		if s.beginFlow() {
 			m.recordFlowLocked(flow, key.egressClass, name)
-			return m.insertSessionLocked(key, id, netProto, family), true, true
+			sess = m.insertSessionLocked(key, id, netProto, family)
+			m.enqueue(sess, destination, payload)
+			return sess, true, true, false
 		}
 		releaseSlot(s.udpSessionSlots)
 	}
@@ -344,14 +367,16 @@ func (m *udpNATManager) getOrCreateSession(
 	if back := m.lru.Back(); back != nil {
 		victim := back.Value.(*udpNATSession)
 		if !s.adoptFlow() {
-			return nil, false, false
+			return nil, false, false, false
 		}
 		delete(m.sessions, victim.key)
 		m.lru.Remove(back)
 		victim.lruElem = nil
 		victim.cancel()
 		m.recordFlowLocked(flow, key.egressClass, name)
-		return m.insertSessionLocked(key, id, netProto, family), true, true
+		sess = m.insertSessionLocked(key, id, netProto, family)
+		m.enqueue(sess, destination, payload)
+		return sess, true, true, false
 	}
 
 	// If udpNAT holds no sessions, try evicting a legacy 4-tuple UDP session.
@@ -359,10 +384,12 @@ func (m *udpNATManager) getOrCreateSession(
 	evicted := s.replaceLRUUDPSessionLocked()
 	s.udpMu.Unlock()
 	if !evicted {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	m.recordFlowLocked(flow, key.egressClass, name)
-	return m.insertSessionLocked(key, id, netProto, family), true, true
+	sess = m.insertSessionLocked(key, id, netProto, family)
+	m.enqueue(sess, destination, payload)
+	return sess, true, true, false
 }
 
 func (m *udpNATManager) insertSessionLocked(

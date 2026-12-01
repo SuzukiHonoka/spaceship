@@ -283,3 +283,93 @@ func TestUDPNAT_LegacyFallbackIsPerEgressAndExpires(t *testing.T) {
 		t.Fatal("resetAll must clear legacy fallback state")
 	}
 }
+
+type legacyFallbackRoute struct {
+	*direct.Direct
+	targetAddr string
+}
+
+func (r *legacyFallbackRoute) String() string { return "rpc" }
+
+func (r *legacyFallbackRoute) DialPacketSession(
+	context.Context,
+	string,
+	transport.PacketFiltering,
+) (transport.MultiPacketConn, error) {
+	return nil, transport.ErrPacketSessionUnsupported
+}
+
+func (r *legacyFallbackRoute) DialPacketTargetContext(_ context.Context, network, _ string) (net.PacketConn, net.Addr, error) {
+	return r.DialPacketTarget(network, "")
+}
+
+func (r *legacyFallbackRoute) DialPacketTarget(network, _ string) (net.PacketConn, net.Addr, error) {
+	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return nil, nil, err
+	}
+	addr, err := net.ResolveUDPAddr(network, r.targetAddr)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	return conn, addr, nil
+}
+
+// TestUDPNAT_LegacyFallbackDoesNotBlackholeSubsequentDatagrams verifies that
+// after DialPacketSession returns ErrPacketSessionUnsupported and the session
+// enters relayViaLegacyFallback's reply window, subsequent datagrams on the
+// same pinned flow immediately fall through to the 4-tuple legacy path rather
+// than being queued into the no-longer-drained EIM session channel.
+func TestUDPNAT_LegacyFallbackDoesNotBlackholeSubsequentDatagrams(t *testing.T) {
+	echoConn, echoPort := listenLoopbackUDP(t)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := echoConn.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echoConn.WriteToUDPAddrPort(buf[:n], from)
+		}
+	}()
+
+	route := &legacyFallbackRoute{
+		Direct:     &direct.Direct{},
+		targetAddr: echoConn.LocalAddr().String(),
+	}
+	service, peer, peerNIC := newLinkedService(t, Config{
+		MaxConnections: 8,
+		MaxUDPSessions: 4,
+		UDPMapping:     UDPMappingEIM,
+		UDPFiltering:   UDPFilteringEIF,
+		UDPIdleTimeout: 5 * time.Second,
+	})
+	service.setResolveRoute(func(string) (transport.Transport, error) { return route, nil })
+
+	client := dialTUNClient(t, peer, peerNIC, 48300)
+	dst := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 60), Port: int(echoPort)}
+	buf := make([]byte, 256)
+
+	// Packet #1 triggers ErrPacketSessionUnsupported and is relayed via
+	// relayViaLegacyFallback (which then waits up to 5s for more replies).
+	if _, err := client.WriteTo([]byte("first"), dst); err != nil {
+		t.Fatalf("write first: %v", err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := client.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "first" {
+		t.Fatalf("read first = %q, %v; want %q", string(buf[:n]), err, "first")
+	}
+
+	// Packet #2 arrives immediately while relayViaLegacyFallback is still in
+	// its 5s reply window; it must succeed promptly via the legacy 4-tuple path.
+	if _, err := client.WriteTo([]byte("second"), dst); err != nil {
+		t.Fatalf("write second: %v", err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(1 * time.Second))
+	n, _, err = client.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "second" {
+		t.Fatalf("read second = %q, %v; want %q", string(buf[:n]), err, "second")
+	}
+}
