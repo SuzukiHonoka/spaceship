@@ -2,16 +2,15 @@ package rpc_test
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/SuzukiHonoka/spaceship/v2/internal/testutil"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
 )
@@ -117,7 +116,7 @@ func TestEndToEnd_TargetResetReachesClientAsReset(t *testing.T) {
 	connectClient(t, startProxyServer(t))
 	_, app, done := proxyThroughTunnel(t, startResponder(t, "partial", true, false), true)
 
-	if _, err := readEnd(app); !errors.Is(err, syscall.ECONNRESET) {
+	if _, err := readEnd(app); !testutil.IsConnReset(err) {
 		t.Fatalf("client saw %v, want a connection reset for a truncated response", err)
 	}
 	if err := <-done; err == nil {
@@ -152,7 +151,7 @@ func TestEndToEnd_TunnelLossReachesClientAsReset(t *testing.T) {
 	}
 	r.resetAll()
 
-	if _, err := readEnd(app); !errors.Is(err, syscall.ECONNRESET) {
+	if _, err := readEnd(app); !testutil.IsConnReset(err) {
 		t.Fatalf("client saw %v after the tunnel was reset, want a connection reset", err)
 	}
 	if err := <-done; err == nil || !strings.Contains(err.Error(), "tunnel lost") {

@@ -4,10 +4,10 @@ import (
 	"errors"
 	"io"
 	"net"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/SuzukiHonoka/spaceship/v2/internal/testutil"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
 )
 
@@ -66,7 +66,7 @@ func TestAbortResetsPeer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			local, remote := tcpPair(t)
 			Abort(tc.wrap(local))
-			if err := readUntilEnd(t, remote); !errors.Is(err, syscall.ECONNRESET) {
+			if err := readUntilEnd(t, remote); !testutil.IsConnReset(err) {
 				t.Fatalf("peer saw %v, want a connection reset", err)
 			}
 		})

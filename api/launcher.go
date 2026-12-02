@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -186,9 +187,11 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 
 	// create socks server for unix socket
 	if cfg.ListenSocksUnix != "" {
-		// support Linux abstract namespace
-		if cfg.ListenSocksUnix[0] != '/' {
-			cfg.ListenSocksUnix = "\x00" + cfg.ListenSocksUnix
+		unixAddr := cfg.ListenSocksUnix
+		// support Linux abstract namespace (Linux/Android only; Windows
+		// filesystem paths like C:\... do not start with '/').
+		if (runtime.GOOS == "linux" || runtime.GOOS == "android") && unixAddr[0] != '/' && unixAddr[0] != '\x00' {
+			unixAddr = "\x00" + unixAddr
 		}
 		socksCfg := &socks.Config{Credentials: basicAuth}
 		if cfg.SOCKS != nil {
@@ -198,7 +201,7 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		s := socks.New(ctx, socksCfg)
 
 		errGroup.Go(func() error {
-			if err := s.ListenAndServe("unix", cfg.ListenSocksUnix); err != nil {
+			if err := s.ListenAndServe("unix", unixAddr); err != nil {
 				return fmt.Errorf("serve unix socks failed: %w", err)
 			}
 			return nil

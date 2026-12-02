@@ -2,13 +2,12 @@ package direct
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/SuzukiHonoka/spaceship/v2/internal/testutil"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
 )
 
@@ -91,7 +90,7 @@ func proxyOnce(t *testing.T, target string) (got string, clientErr, proxyErr err
 
 func TestDirectProxyRelaysTargetResetAsReset(t *testing.T) {
 	_, err, proxyErr := proxyOnce(t, startTarget(t, "partial response", true))
-	if !errors.Is(err, syscall.ECONNRESET) {
+	if !testutil.IsConnReset(err) {
 		t.Fatalf("client saw %v, want a connection reset for a truncated response", err)
 	}
 	if proxyErr == nil {

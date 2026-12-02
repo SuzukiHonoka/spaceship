@@ -9,12 +9,12 @@ import (
 	"net"
 	nethttp "net/http"
 	"net/http/httptest"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/sniff"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/testutil"
 )
 
 func freeHTTPAddr(t *testing.T) string {
@@ -425,7 +425,7 @@ func TestHandleConnectIP_DialFailureAfterEstablishedIsNotHTTP(t *testing.T) {
 		if errors.As(readErr, &netErr) && netErr.Timeout() {
 			t.Fatal("timed out reading after CONNECT 200")
 		}
-		if !errors.Is(readErr, syscall.ECONNRESET) {
+		if !testutil.IsConnReset(readErr) {
 			t.Fatalf("connection ended with %v, want a reset", readErr)
 		}
 	}
