@@ -1,3 +1,3 @@
 package manifest
 
-const VersionCode = "2.2.8"
+const VersionCode = "2.2.9"
