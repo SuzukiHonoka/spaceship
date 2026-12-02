@@ -495,8 +495,8 @@ Single long-lived session echoing chunks of the given size (round-trip wire volu
 |---|---|---:|---:|
 | Codec | `ProxyCodec` marshal (16 B – 256 KiB) | 57.5 – 94.0 ns | 16 B / 1 alloc |
 | Codec | `ProxyCodec` unmarshal (16 B – 256 KiB) | 13.3 – 15.7 ns | **0 B / 0 allocs** |
-| Pool | `ConnQueue` checkout (busy / parallel) | 52.7 ns / 223.0 ns | 64 B / 2 allocs |
-| Sniffer | Non-HTTP (1,400 B) / TLS SNI / HTTP Host | 326 ns / 418 ns / 461 ns | 3 / 5 / 6 allocs |
+| Pool | `ConnQueue` checkout (busy / parallel) | 35.7 ns / 188.6 ns | 28 B / 2 allocs |
+| Sniffer | Non-HTTP (1,400 B) / TLS SNI / HTTP Host | 94.9 ns / 108.5 ns / 184.1 ns | 2 / 4 / 5 allocs |
 | Router | CIDR match (2,048 prefixes, 2 lookups/op) | 38.3 ns | **0 B / 0 allocs** |
 
 Reproduce locally:
