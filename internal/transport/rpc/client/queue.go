@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
@@ -559,7 +560,13 @@ retry:
 	}
 
 	if !el.surplus {
-		return el, (&wrapperRelease{w: el}).call, nil
+		var released atomic.Bool
+		return el, func() error {
+			if !released.CompareAndSwap(false, true) {
+				return nil
+			}
+			return el.Done()
+		}, nil
 	}
 	return el, (&wrapperRelease{w: el, q: q}).call, nil
 }

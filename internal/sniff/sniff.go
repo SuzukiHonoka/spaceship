@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
@@ -75,6 +76,15 @@ var httpMethods = [][]byte{
 	[]byte("TRACE "),
 }
 
+const initialPeekCap = 1536
+
+var peekBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, initialPeekCap)
+		return &b
+	},
+}
+
 // Peek reads the opening flight of r and reports the hostname it carries.
 // The returned reader yields those bytes and then the unread remainder of r.
 // A timeout, a short read, or a flight that is not HTTP/1 or TLS leaves host
@@ -84,14 +94,25 @@ func Peek(r io.Reader, timeout time.Duration) (host string, replay io.Reader) {
 	if r == nil {
 		return "", nil
 	}
-	defer disarm(arm(r, timeout))
+	if timeout > 0 {
+		if d, ok := r.(deadliner); ok {
+			_ = d.SetReadDeadline(time.Now().Add(timeout))
+			defer func() { _ = d.SetReadDeadline(time.Time{}) }()
+		}
+	}
 
-	buf := make([]byte, 0, 1536)
+	bp := peekBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
 	for len(buf) < maxSniff && wantMore(buf) {
 		if len(buf) == cap(buf) {
 			nextCap := min(cap(buf)*2, maxSniff)
 			grown := make([]byte, len(buf), nextCap)
 			copy(grown, buf)
+			if bp != nil {
+				*bp = (*bp)[:0]
+				peekBufPool.Put(bp)
+				bp = nil
+			}
 			buf = grown
 		}
 		limit := min(cap(buf), maxSniff)
@@ -104,31 +125,21 @@ func Peek(r io.Reader, timeout time.Duration) (host string, replay io.Reader) {
 		}
 	}
 	if len(buf) == 0 {
+		if bp != nil {
+			*bp = (*bp)[:0]
+			peekBufPool.Put(bp)
+		}
 		return "", r
 	}
-	return extract(buf), transport.PrependOwned(r, buf)
+	host = extract(buf)
+	if bp != nil {
+		return host, transport.PrependPooled(r, buf, &peekBufPool, bp)
+	}
+	return host, transport.PrependOwned(r, buf)
 }
 
 type deadliner interface {
 	SetReadDeadline(time.Time) error
-}
-
-func arm(r io.Reader, timeout time.Duration) func() {
-	if timeout <= 0 {
-		return func() {}
-	}
-	d, ok := r.(deadliner)
-	if !ok {
-		return func() {}
-	}
-	_ = d.SetReadDeadline(time.Now().Add(timeout))
-	return func() { _ = d.SetReadDeadline(time.Time{}) }
-}
-
-func disarm(restore func()) {
-	if restore != nil {
-		restore()
-	}
 }
 
 // wantMore reports whether buf is an incomplete HTTP/1 header block or an

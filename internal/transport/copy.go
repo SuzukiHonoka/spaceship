@@ -6,6 +6,7 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -28,8 +29,20 @@ type ConnUnwrapper interface {
 // reply, and a buffered handshake reader will have consumed them; this hands
 // them to the transport without keeping that reader in the data path.
 type PrefixedConn struct {
-	prefix []byte
-	conn   net.Conn
+	prefix    []byte
+	conn      net.Conn
+	pool      *sync.Pool
+	pooledBuf *[]byte
+}
+
+func (p *PrefixedConn) releasePrefix() {
+	p.prefix = nil
+	if p.pool != nil && p.pooledBuf != nil {
+		*p.pooledBuf = (*p.pooledBuf)[:0]
+		p.pool.Put(p.pooledBuf)
+		p.pool = nil
+		p.pooledBuf = nil
+	}
 }
 
 // WithPrefix returns a reader that yields prefix and then conn. When prefix
@@ -57,7 +70,17 @@ func Prepend(r io.Reader, prefix []byte) io.Reader {
 // PrependOwned behaves like Prepend but takes ownership of prefix without
 // cloning it. The caller must not modify prefix after calling PrependOwned.
 func PrependOwned(r io.Reader, prefix []byte) io.Reader {
+	return PrependPooled(r, prefix, nil, nil)
+}
+
+// PrependPooled behaves like PrependOwned and returns pooledBuf to pool once
+// prefix has been completely drained by reads.
+func PrependPooled(r io.Reader, prefix []byte, pool *sync.Pool, pooledBuf *[]byte) io.Reader {
 	if r == nil || len(prefix) == 0 {
+		if pool != nil && pooledBuf != nil {
+			*pooledBuf = (*pooledBuf)[:0]
+			pool.Put(pooledBuf)
+		}
 		return r
 	}
 	if p, ok := r.(*PrefixedConn); ok {
@@ -65,21 +88,28 @@ func PrependOwned(r io.Reader, prefix []byte) io.Reader {
 			merged := make([]byte, 0, len(prefix)+len(p.prefix))
 			merged = append(merged, prefix...)
 			merged = append(merged, p.prefix...)
-			prefix = merged
-			p.prefix = nil
+			p.releasePrefix()
+			if pool != nil && pooledBuf != nil {
+				*pooledBuf = (*pooledBuf)[:0]
+				pool.Put(pooledBuf)
+			}
+			return &PrefixedConn{prefix: merged, conn: p.conn}
 		}
-		return &PrefixedConn{prefix: prefix, conn: p.conn}
+		p.releasePrefix()
+		return &PrefixedConn{prefix: prefix, conn: p.conn, pool: pool, pooledBuf: pooledBuf}
 	}
 	if c, ok := r.(net.Conn); ok {
-		return &PrefixedConn{prefix: prefix, conn: c}
+		return &PrefixedConn{prefix: prefix, conn: c, pool: pool, pooledBuf: pooledBuf}
 	}
-	return &pendingReader{pending: prefix, r: r}
+	return &pendingReader{pending: prefix, r: r, pool: pool, pooledBuf: pooledBuf}
 }
 
 // pendingReader replays bytes pulled off a reader that is not a net.Conn.
 type pendingReader struct {
-	pending []byte
-	r       io.Reader
+	pending   []byte
+	r         io.Reader
+	pool      *sync.Pool
+	pooledBuf *[]byte
 }
 
 func (p *pendingReader) Read(b []byte) (int, error) {
@@ -88,6 +118,12 @@ func (p *pendingReader) Read(b []byte) (int, error) {
 		p.pending = p.pending[n:]
 		if len(p.pending) == 0 {
 			p.pending = nil
+			if p.pool != nil && p.pooledBuf != nil {
+				*p.pooledBuf = (*p.pooledBuf)[:0]
+				p.pool.Put(p.pooledBuf)
+				p.pool = nil
+				p.pooledBuf = nil
+			}
 		}
 		return n, nil
 	}
@@ -111,7 +147,7 @@ func (p *PrefixedConn) Read(b []byte) (int, error) {
 		n := copy(b, p.prefix)
 		p.prefix = p.prefix[n:]
 		if len(p.prefix) == 0 {
-			p.prefix = nil
+			p.releasePrefix()
 		}
 		return n, nil
 	}
@@ -149,7 +185,7 @@ func (p *PrefixedConn) flushPrefix(w io.Writer) (int64, error) {
 	n, err := w.Write(p.prefix)
 	p.prefix = p.prefix[n:]
 	if len(p.prefix) == 0 {
-		p.prefix = nil
+		p.releasePrefix()
 	}
 	return int64(n), err
 }
