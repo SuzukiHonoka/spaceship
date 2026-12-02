@@ -212,6 +212,8 @@ func runKernelISPIntegrationHelper(t *testing.T) {
 			CheckInterval:        200 * time.Millisecond,
 			MinEvalAge:           200 * time.Millisecond,
 			RetransRateThreshold: 0.05,
+			RTTInflationFactor:   3.0,
+			RTTInflationMinDelta: 100 * time.Millisecond,
 			StrikeLimit:          2,
 			SlotCooldown:         300 * time.Millisecond,
 			CanaryCooldownBase:   30 * time.Second,
@@ -221,10 +223,18 @@ func runKernelISPIntegrationHelper(t *testing.T) {
 		connectClientWithMux(t, ln.Addr().String(), 2)
 		waitPool(t, 5*time.Second, "became ready", allReady(2))
 
-		// Apply 8% loss + 40ms delay across the entire loopback interface
-		// (loopback carries client<->relay<->server<->target hops, so 8% per
-		// hop produces sustained multi-hop packet loss and RTT inflation).
-		runISPNetCmd(t, "tc", "qdisc", "add", "dev", "lo", "root", "netem", "loss", "8%", "delay", "40ms")
+		// Establish a fast (~1ms) baseline RTT on both connections before
+		// applying whole-link netem so the canary deterministically sees RTT
+		// inflation even if a short probe window experiences zero random drops.
+		for range 2 {
+			sendConcurrentProbes(t, echoAddr, 2, []byte("fast-baseline"))
+		}
+
+		// Apply 4% loss + 70ms delay across the entire loopback interface
+		// (loopback carries client<->relay<->server<->target hops, producing
+		// real packet loss and deterministic >= 280ms RTT inflation without
+		// multi-hop RTO stalls exceeding probe timeouts).
+		runISPNetCmd(t, "tc", "qdisc", "add", "dev", "lo", "root", "netem", "loss", "4%", "delay", "70ms")
 		defer func() { _ = exec.Command("tc", "qdisc", "del", "dev", "lo", "root").Run() }()
 
 		payload := bytes.Repeat([]byte("N"), 8*1024)
