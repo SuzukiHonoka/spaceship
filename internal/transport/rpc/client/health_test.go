@@ -837,3 +837,204 @@ func TestHealthDetectorIgnoresStaleHeaderRTTAndDrainingUnacked(t *testing.T) {
 		t.Fatalf("healthy connection accumulated %d strikes, want 0", got)
 	}
 }
+
+func TestHealthDetectorSingleHeaderRTTSpikeDoesNotRotate(t *testing.T) {
+	addr := startReadyTestServer(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	policy := PoolPolicy{
+		CheckInterval:        5 * time.Second,
+		MinEvalAge:           15 * time.Second,
+		RTTInflationFactor:   3.0,
+		RTTInflationMinDelta: 150 * time.Millisecond,
+		StrikeLimit:          3,
+	}
+	q := NewConnQueue(2, newReadyTestParams(addr, policy))
+	q.nowFn = func() time.Time { return now }
+
+	w1, _ := q.Dial()
+	w2, _ := q.Dial()
+	q.Add(w1)
+	q.Add(w2)
+	defer q.Destroy()
+	waitCondition(t, 5*time.Second, "both READY", func() bool {
+		return w1.getState() == connectivity.Ready && w2.getState() == connectivity.Ready
+	})
+
+	var snapsMu sync.Mutex
+	snaps := map[*ConnWrapper]tcpSnapshot{
+		w1: {
+			Connected: true, Gen: 1, Age: 30 * time.Second, DialRTT: 140 * time.Millisecond,
+			BytesTx: 10000, BytesRx: 10000, HeaderRTT: 140 * time.Millisecond, HeaderRTTSamples: 1, HeaderRTTAt: now,
+			Socket: tcpSocketInfo{Supported: true, RTT: 140 * time.Millisecond, SegsOut: 100},
+		},
+		w2: {
+			Connected: true, Gen: 1, Age: 30 * time.Second, DialRTT: 140 * time.Millisecond,
+			BytesTx: 10000, BytesRx: 10000,
+			Socket: tcpSocketInfo{Supported: true, RTT: 140 * time.Millisecond, SegsOut: 100},
+		},
+	}
+	q.snapshotFn = func(w *ConnWrapper) tcpSnapshot {
+		snapsMu.Lock()
+		defer snapsMu.Unlock()
+		return snaps[w]
+	}
+
+	mon := newHealthMonitor(q, policy)
+	mon.evaluateOnce(context.Background())
+
+	// Tick 1: one transient 1.2s HeaderRTT sample arrives on w1 -> 1 strike.
+	now = now.Add(5 * time.Second)
+	spikeAt := now
+	snapsMu.Lock()
+	snaps[w1] = tcpSnapshot{
+		Connected: true, Gen: 1, Age: 35 * time.Second, DialRTT: 140 * time.Millisecond,
+		BytesTx: 20000, BytesRx: 20000, HeaderRTT: 1200 * time.Millisecond, HeaderRTTSamples: 2, HeaderRTTAt: spikeAt,
+		Socket: tcpSocketInfo{Supported: true, RTT: 145 * time.Millisecond, SegsOut: 120},
+	}
+	snaps[w2] = tcpSnapshot{
+		Connected: true, Gen: 1, Age: 35 * time.Second, DialRTT: 140 * time.Millisecond,
+		BytesTx: 20000, BytesRx: 20000,
+		Socket: tcpSocketInfo{Supported: true, RTT: 140 * time.Millisecond, SegsOut: 120},
+	}
+	snapsMu.Unlock()
+	mon.evaluateOnce(context.Background())
+	if got := w1.degradedStrikes.Load(); got != 1 {
+		t.Fatalf("strikes after single spike = %d, want 1", got)
+	}
+
+	// Ticks 2..4: no new HeaderRTT sample arrives (HeaderRTTSamples stays 2,
+	// HeaderRTTAt is still only 5-15s old), while live Socket.RTT is healthy
+	// and data keeps flowing. Must NOT accumulate extra strikes or rotate w1.
+	for step := uint64(2); step <= 4; step++ {
+		now = now.Add(5 * time.Second)
+		snapsMu.Lock()
+		snaps[w1] = tcpSnapshot{
+			Connected: true, Gen: 1, Age: time.Duration(30+step*5) * time.Second, DialRTT: 140 * time.Millisecond,
+			BytesTx: 20000 + step*4096, BytesRx: 20000 + step*4096,
+			HeaderRTT: 1200 * time.Millisecond, HeaderRTTSamples: 2, HeaderRTTAt: spikeAt,
+			Socket: tcpSocketInfo{Supported: true, RTT: 145 * time.Millisecond, SegsOut: 120 + step*10},
+		}
+		snaps[w2] = tcpSnapshot{
+			Connected: true, Gen: 1, Age: time.Duration(30+step*5) * time.Second, DialRTT: 140 * time.Millisecond,
+			BytesTx: 20000 + step*4096, BytesRx: 20000 + step*4096,
+			Socket: tcpSocketInfo{Supported: true, RTT: 140 * time.Millisecond, SegsOut: 120 + step*10},
+		}
+		snapsMu.Unlock()
+		mon.evaluateOnce(context.Background())
+	}
+
+	if q.Conn[0] != w1 {
+		t.Fatal("single transient HeaderRTT spike falsely rotated healthy connection")
+	}
+	if got := w1.degradedStrikes.Load(); got != 1 {
+		t.Fatalf("strikes after single spike without new samples = %d, want 1", got)
+	}
+
+	// Once freshWindow (20s) expires without further slow samples, strikes decay to 0.
+	now = now.Add(10 * time.Second)
+	snapsMu.Lock()
+	snaps[w1] = tcpSnapshot{
+		Connected: true, Gen: 1, Age: 60 * time.Second, DialRTT: 140 * time.Millisecond,
+		BytesTx: 50000, BytesRx: 50000,
+		HeaderRTT: 1200 * time.Millisecond, HeaderRTTSamples: 2, HeaderRTTAt: spikeAt,
+		Socket: tcpSocketInfo{Supported: true, RTT: 145 * time.Millisecond, SegsOut: 180},
+	}
+	snapsMu.Unlock()
+	mon.evaluateOnce(context.Background())
+	if got := w1.degradedStrikes.Load(); got != 0 {
+		t.Fatalf("strikes did not decay back to 0 after freshWindow: got %d", got)
+	}
+}
+
+func TestHealthDetectorIdlePeerDoesNotBypassCanary(t *testing.T) {
+	addr := startReadyTestServer(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	policy := PoolPolicy{
+		CheckInterval:        5 * time.Second,
+		MinEvalAge:           15 * time.Second,
+		RTTInflationFactor:   3.0,
+		RTTInflationMinDelta: 150 * time.Millisecond,
+		StrikeLimit:          2,
+		SlotCooldown:         60 * time.Second,
+		CanaryCooldownBase:   30 * time.Second,
+		CanaryCooldownMax:    2 * time.Minute,
+	}
+	q := NewConnQueue(2, newReadyTestParams(addr, policy))
+	q.nowFn = func() time.Time { return now }
+
+	w1, _ := q.Dial()
+	w2, _ := q.Dial()
+	q.Add(w1)
+	q.Add(w2)
+	defer q.Destroy()
+	waitCondition(t, 5*time.Second, "both READY", func() bool {
+		return w1.getState() == connectivity.Ready && w2.getState() == connectivity.Ready
+	})
+
+	var snapsMu sync.Mutex
+	snaps := map[*ConnWrapper]tcpSnapshot{
+		w1: {
+			Connected: true, Gen: 1, Age: 30 * time.Second, DialRTT: 100 * time.Millisecond,
+			BytesTx: 50000, BytesRx: 50000,
+			Socket: tcpSocketInfo{Supported: true, RTT: 100 * time.Millisecond, SegsOut: 200},
+		},
+		w2: {
+			Connected: true, Gen: 1, Age: 30 * time.Second, DialRTT: 100 * time.Millisecond,
+			BytesTx: 50000, BytesRx: 50000,
+			Socket: tcpSocketInfo{Supported: true, RTT: 100 * time.Millisecond, SegsOut: 200},
+		},
+	}
+	q.snapshotFn = func(w *ConnWrapper) tcpSnapshot {
+		snapsMu.Lock()
+		defer snapsMu.Unlock()
+		return snaps[w]
+	}
+
+	mon := newHealthMonitor(q, policy)
+	// Tick 0 & 1: both peers carry healthy traffic so w2 satisfies hasProvenTraffic.
+	mon.evaluateOnce(context.Background())
+	now = now.Add(5 * time.Second)
+	snapsMu.Lock()
+	snaps[w1] = tcpSnapshot{
+		Connected: true, Gen: 1, Age: 35 * time.Second, DialRTT: 100 * time.Millisecond,
+		BytesTx: 60000, BytesRx: 60000,
+		Socket: tcpSocketInfo{Supported: true, RTT: 100 * time.Millisecond, SegsOut: 220},
+	}
+	snaps[w2] = tcpSnapshot{
+		Connected: true, Gen: 1, Age: 35 * time.Second, DialRTT: 100 * time.Millisecond,
+		BytesTx: 60000, BytesRx: 60000,
+		Socket: tcpSocketInfo{Supported: true, RTT: 100 * time.Millisecond, SegsOut: 220},
+	}
+	snapsMu.Unlock()
+	mon.evaluateOnce(context.Background())
+
+	// Advance 30s with w2 completely idle (no byte/seg deltas) while w1 sees
+	// sustained 900ms RTT across 2 ticks. Because w2 has been idle beyond
+	// peerFreshWindow, w1 must rotate as a CANARY rather than bypassing canary.
+	now = now.Add(30 * time.Second)
+	for step := uint64(1); step <= 2; step++ {
+		now = now.Add(5 * time.Second)
+		snapsMu.Lock()
+		snaps[w1] = tcpSnapshot{
+			Connected: true, Gen: 1, Age: time.Duration(65+step*5) * time.Second, DialRTT: 100 * time.Millisecond,
+			BytesTx: 60000 + step*10000, BytesRx: 60000 + step*10000,
+			Socket: tcpSocketInfo{Supported: true, RTT: 900 * time.Millisecond, SegsOut: 220 + step*20},
+		}
+		snaps[w2] = tcpSnapshot{
+			Connected: true, Gen: 1, Age: time.Duration(65+step*5) * time.Second, DialRTT: 100 * time.Millisecond,
+			BytesTx: 60000, BytesRx: 60000, // idle
+			Socket: tcpSocketInfo{Supported: true, RTT: 100 * time.Millisecond, SegsOut: 220},
+		}
+		snapsMu.Unlock()
+		mon.evaluateOnce(context.Background())
+	}
+
+	if q.Conn[0] == w1 {
+		t.Fatal("degraded w1 was not rotated")
+	}
+	if mon.canaryWrapper == nil {
+		t.Fatal("idle peer w2 falsely counted as healthy peer and bypassed canary verification")
+	}
+}

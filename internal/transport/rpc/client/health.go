@@ -35,10 +35,11 @@ type wrapperHealthState struct {
 	strikes           int
 	unackedStallTicks int
 
-	lastRetransRate  float64
-	lastEffectiveRTT time.Duration
-	lastSampleBad    bool
-	lastBadReason    string
+	lastRetransRate       float64
+	lastEffectiveRTT      time.Duration
+	lastSampleBad         bool
+	lastBadReason         string
+	lastHealthyActivityAt time.Time
 }
 
 type healthMonitor struct {
@@ -245,13 +246,16 @@ func (m *healthMonitor) updateWrapperMetrics(now time.Time, w *ConnWrapper, snap
 	st.hasPrev = true
 
 	// Choose the freshest reliable RTT sample for this tick:
-	// - Include HeaderRTT while it is fresh (either arrived this tick or within
-	//   the bounded freshness window max(4*CheckInterval, 2s)), or when kernel
-	//   TCP_INFO is unavailable.
-	// - Once HeaderRTT expires on an idle/long-stream socket, fall back to live
-	//   kernel Socket.RTT so an old transient spike cannot linger forever.
+	// - Include HeaderRTT while it is fresh (arrived this tick or within the
+	//   bounded freshness window), or when kernel TCP_INFO is unavailable.
+	// - Strike increments from HeaderRTT require a newly arrived sample
+	//   (dHeaderSamples > 0) so a single transient spike cannot accumulate
+	//   multiple strikes across ticks, while strikes are held (not decayed)
+	//   during the freshness window so slow probes spanning multiple ticks can
+	//   still accumulate strikes.
 	freshWindow := max(4*m.policy.CheckInterval, 2*time.Second)
-	headerFresh := dHeaderSamples > 0 || (!snap.HeaderRTTAt.IsZero() && now.Sub(snap.HeaderRTTAt) <= freshWindow)
+	headerArrived := dHeaderSamples > 0 || (!hadPrev && snap.HeaderRTTSamples > 0)
+	headerFresh := headerArrived || (!snap.HeaderRTTAt.IsZero() && now.Sub(snap.HeaderRTTAt) <= freshWindow)
 	effRTT := snap.Socket.RTT
 	if (headerFresh || !snap.Socket.Supported || effRTT == 0) && snap.HeaderRTT > effRTT {
 		effRTT = snap.HeaderRTT
@@ -286,18 +290,25 @@ func (m *healthMonitor) updateWrapperMetrics(now time.Time, w *ConnWrapper, snap
 		reason = fmt.Sprintf("retrans=%.1f%% (%d/%d segs)", retransRate*100, dRetrans, dSegs)
 	}
 
-	// Signal 2: RTT inflation relative to baseline (only when fresh traffic
-	// occurred in this tick, preventing stale samples on idle sockets).
+	// Signal 2: RTT inflation relative to baseline. Only charge a strike when
+	// the inflated RTT signal itself was freshly observed this tick: live
+	// kernel Socket.RTT with socket traffic, or a newly arrived HeaderRTT
+	// sample.
 	refBaseline := minPositiveDuration(st.baselineRTT, m.poolBaselineRTT)
 	hasActivity := dBytes > 0 || dSegs > 0 || dHeaderSamples > 0
+	var headerPending bool
 	if !bad && !inWarmup && effRTT > 0 && refBaseline > 0 && hasActivity {
 		rttLimit := max(
 			time.Duration(float64(refBaseline)*m.policy.RTTInflationFactor),
 			refBaseline+m.policy.RTTInflationMinDelta,
 		)
-		if effRTT >= rttLimit {
+		socketInflated := snap.Socket.Supported && snap.Socket.RTT >= rttLimit && (dBytes > 0 || dSegs > 0)
+		headerInflated := headerArrived && snap.HeaderRTT >= rttLimit
+		if socketInflated || headerInflated {
 			bad = true
 			reason = fmt.Sprintf("rtt=%s vs baseline %s", effRTT.Round(time.Millisecond), refBaseline.Round(time.Millisecond))
+		} else if headerFresh && snap.HeaderRTT >= rttLimit {
+			headerPending = true
 		}
 	}
 
@@ -331,12 +342,15 @@ func (m *healthMonitor) updateWrapperMetrics(now time.Time, w *ConnWrapper, snap
 	// sustained noisy random packet loss (which occasionally dips below the
 	// threshold on one tick) does not lose all accumulated evidence.
 	if hasActivity || hasRetrans {
-		if st.strikes > 0 {
-			st.strikes--
-			w.degradedStrikes.Store(int32(st.strikes)) // #nosec G115 -- strikes is a small non-negative tick counter
-		}
-		if st.strikes == 0 {
-			st.lastBadReason = ""
+		if !headerPending {
+			st.lastHealthyActivityAt = now
+			if st.strikes > 0 {
+				st.strikes--
+				w.degradedStrikes.Store(int32(st.strikes)) // #nosec G115 -- strikes is a small non-negative tick counter
+			}
+			if st.strikes == 0 {
+				st.lastBadReason = ""
+			}
 		}
 	}
 	if effRTT > 0 && (hasActivity || !hadPrev) {
@@ -412,9 +426,11 @@ func (m *healthMonitor) handleDegraded(ctx context.Context, now time.Time, entri
 	}
 
 	// Step 2: partition active READY wrappers into degraded vs proven healthy peers.
-	// A freshly dialed wrapper with zero real traffic must not count as a healthy
-	// peer, otherwise whole-path degradation can ping-pong across slots while a
-	// fresh socket has not yet carried a stream.
+	// A freshly dialed wrapper with zero real traffic — or a peer that has been
+	// idle throughout the degradation window — must not count as a healthy peer,
+	// otherwise whole-path degradation can bypass canary verification and rotate
+	// active slots one after another while idle peers sit untouched.
+	peerFreshWindow := max(m.policy.CheckInterval*time.Duration(m.policy.StrikeLimit+1), 2*m.policy.CheckInterval)
 	var (
 		degraded       []readyEval
 		hasHealthyPeer bool
@@ -423,7 +439,8 @@ func (m *healthMonitor) handleDegraded(ctx context.Context, now time.Time, entri
 		if e.st.strikes >= m.policy.StrikeLimit {
 			degraded = append(degraded, e)
 		} else if e.st.strikes == 0 && !e.st.lastSampleBad && e.st.hasPrev &&
-			e.snap.Age >= m.policy.MinEvalAge && hasProvenTraffic(e.snap) {
+			e.snap.Age >= m.policy.MinEvalAge && hasProvenTraffic(e.snap) &&
+			!e.st.lastHealthyActivityAt.IsZero() && now.Sub(e.st.lastHealthyActivityAt) <= peerFreshWindow {
 			hasHealthyPeer = true
 		}
 	}
