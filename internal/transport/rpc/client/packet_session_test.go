@@ -170,7 +170,8 @@ func TestDialPacketSessionErrorsAndLegacyFallback(t *testing.T) {
 			return newMockPacketClientStream(ctx), nil
 		},
 	}
-	if _, err := c.DialPacketSession(nil, "udp4", transport.PacketFilteringEIF); !errors.Is(err, context.DeadlineExceeded) { //nolint:staticcheck // intentionally testing nil parent context
+	var nilCtx context.Context
+	if _, err := c.DialPacketSession(nilCtx, "udp4", transport.PacketFilteringEIF); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded, got %v", err)
 	}
 }

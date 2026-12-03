@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -177,7 +178,7 @@ func TestKernelConnUnixStreamVsDatagram(t *testing.T) {
 	}
 
 	dgramPath := filepath.Join(dir, "dgram.sock")
-	if len(dgramPath) <= 100 {
+	if runtime.GOOS != "windows" && len(dgramPath) <= 100 {
 		pc, err := net.ListenPacket("unixgram", dgramPath)
 		if err != nil {
 			t.Fatal(err)
