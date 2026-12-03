@@ -1,12 +1,15 @@
 package socks
 
 import (
+	"context"
+	"errors"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/blackhole"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/direct"
 )
 
@@ -152,5 +155,79 @@ func TestUDPRelay_EIMCachesRouteDecision(t *testing.T) {
 	}
 	if got := lookups.Load(); got != 1 {
 		t.Fatalf("route lookups = %d for %d datagrams, want 1", got, datagrams)
+	}
+}
+
+type failingSessionRoute struct {
+	direct.Direct
+	err error
+}
+
+func (r *failingSessionRoute) DialPacketSession(context.Context, string, transport.PacketFiltering) (transport.MultiPacketConn, error) {
+	return nil, r.err
+}
+
+func TestEIMRouteCacheAndFallbackPaths(t *testing.T) {
+	var cache eimRouteCache
+	now := time.Now().UnixNano()
+	cache.put("expired", eimRouteDecision{eim: true, expires: now - 1}, 2)
+	if _, ok := cache.get("expired", now); ok {
+		t.Fatal("expected expired entry to miss")
+	}
+	cache.put("a", eimRouteDecision{eim: true, expires: now + int64(time.Minute)}, 2)
+	cache.put("b", eimRouteDecision{eim: true, expires: now + int64(time.Minute)}, 2)
+	cache.put("c", eimRouteDecision{eim: true, expires: now + int64(time.Minute)}, 2)
+	if len(cache.entries) != 2 {
+		t.Fatalf("cache len = %d, want 2 after eviction", len(cache.entries))
+	}
+
+	relay, err := NewUDPRelay(net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = relay.Close() }()
+
+	clientAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 55555}
+	hdr := &UDPHeader{Addr: &AddrSpec{IP: net.IPv4(8, 8, 8, 8).To4(), Port: 53}}
+
+	// Non-PacketSessionDialer route returns handled=false and caches non-EIM decision.
+	relay.getRoute = func(string) (transport.Transport, error) { return blackhole.New(), nil }
+	if relay.tryHandlePacketEIM(hdr, []byte("x"), clientAddr) {
+		t.Fatal("blackhole route should fall back (handled=false)")
+	}
+	// Cached non-EIM decision also returns false.
+	if relay.tryHandlePacketEIM(hdr, []byte("x"), clientAddr) {
+		t.Fatal("cached non-EIM route should return false")
+	}
+
+	// Route lookup error falls back (handled=false).
+	relay.eimRoutes.clear()
+	relay.getRoute = func(string) (transport.Transport, error) { return nil, errors.New("no route") }
+	if relay.tryHandlePacketEIM(hdr, []byte("x"), clientAddr) {
+		t.Fatal("route error should return false")
+	}
+
+	// ErrPacketSessionUnsupported falls back (handled=false) and caches decision.
+	relay.eimRoutes.clear()
+	relay.getRoute = func(string) (transport.Transport, error) {
+		return &failingSessionRoute{err: transport.ErrPacketSessionUnsupported}, nil
+	}
+	if relay.tryHandlePacketEIM(hdr, []byte("x"), clientAddr) {
+		t.Fatal("ErrPacketSessionUnsupported should return false")
+	}
+
+	// Other DialPacketSession error returns handled=true (drops datagram without legacy fallback).
+	relay.eimRoutes.clear()
+	relay.getRoute = func(string) (transport.Transport, error) {
+		return &failingSessionRoute{err: errors.New("dial failed")}, nil
+	}
+	if !relay.tryHandlePacketEIM(hdr, []byte("x"), clientAddr) {
+		t.Fatal("non-legacy DialPacketSession error should return handled=true")
+	}
+
+	// Closed relay returns handled=true immediately.
+	_ = relay.Close()
+	if !relay.tryHandlePacketEIM(hdr, []byte("x"), clientAddr) {
+		t.Fatal("closed relay should return handled=true")
 	}
 }

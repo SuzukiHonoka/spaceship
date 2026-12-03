@@ -375,3 +375,68 @@ func TestServeDNSLegacyFailureReturnsServfail(t *testing.T) {
 		t.Fatalf("ServeDNS() response = %+v, want SERVFAIL", recorder.msg)
 	}
 }
+
+func TestDNSServerStartAndClose(t *testing.T) {
+	probe, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := probe.LocalAddr().String()
+	_ = probe.Close()
+
+	s, err := NewServer(addr, false)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	s.exchanger = fakeWireExchanger{exchange: func(_ context.Context, wire []byte, _ proto.Network, _ bool) ([]byte, error) {
+		q := new(mdns.Msg)
+		if err := q.Unpack(wire); err != nil {
+			return nil, err
+		}
+		resp := new(mdns.Msg)
+		resp.SetReply(q)
+		return resp.Pack()
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Start(ctx)
+	}()
+
+	// Poll briefly until UDP socket is bound and answers queries.
+	client := &mdns.Client{Timeout: 500 * time.Millisecond}
+	q := new(mdns.Msg).SetQuestion("start-test.example.", mdns.TypeA)
+	var resp *mdns.Msg
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, _, err = client.Exchange(q, addr)
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil || resp == nil || resp.Rcode != mdns.RcodeSuccess {
+		cancel()
+		<-done
+		t.Fatalf("UDP query to started server failed: resp=%+v err=%v", resp, err)
+	}
+
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start() after cancel = %v, want context.Canceled", err)
+	}
+
+	// Start with invalid address returns bind error immediately.
+	bad, err := NewServer("invalid-addr", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bad.Start(context.Background()); err == nil {
+		t.Fatal("Start(invalid-addr) expected error")
+	}
+	// Close on nil srv is safe.
+	if err := (&Server{}).Close(); err != nil {
+		t.Fatalf("(&Server{}).Close() = %v", err)
+	}
+}

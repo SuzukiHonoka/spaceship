@@ -1,8 +1,11 @@
 package client
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -204,5 +207,161 @@ func TestClientProxyCancellationBeforeReplyUnblocksGate(t *testing.T) {
 				t.Fatalf("forwarded %d writes before the proxy reply", got)
 			}
 		})
+	}
+}
+
+type scriptedProxyStream struct {
+	proxy.Proxy_ProxyClient
+	ctx      context.Context
+	recvMsgs []*proxy.ProxyDST
+	waitEOF  chan struct{}
+	sentCh   chan *proxy.ProxySRC
+	recvErr  error
+	sendErr  error
+	idx      int
+}
+
+func (s *scriptedProxyStream) Send(m *proxy.ProxySRC) error {
+	if s.sendErr != nil {
+		return s.sendErr
+	}
+	if s.sentCh != nil {
+		select {
+		case s.sentCh <- m:
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (s *scriptedProxyStream) RecvMsg(v any) error {
+	if s.idx < len(s.recvMsgs) {
+		msg := s.recvMsgs[s.idx]
+		if msg.Status == proxy.ProxyStatus_EOF && s.waitEOF != nil {
+			select {
+			case <-s.waitEOF:
+			case <-s.ctx.Done():
+				return s.ctx.Err()
+			}
+		}
+		s.idx++
+		dst := v.(*proxy.ProxyDST)
+		dst.Status = msg.Status
+		dst.HeaderOrPayload = msg.HeaderOrPayload
+		return nil
+	}
+	if s.recvErr != nil {
+		return s.recvErr
+	}
+	<-s.ctx.Done()
+	return s.ctx.Err()
+}
+
+type shortWriter struct{}
+
+func (shortWriter) Write([]byte) (int, error) { return 0, nil }
+
+type abortTrackingWriter struct {
+	bytes.Buffer
+	aborted bool
+}
+
+func (w *abortTrackingWriter) Abort() error {
+	w.aborted = true
+	return nil
+}
+
+func TestForwarder_StartStatusesStatsAndAbort(t *testing.T) {
+	// Normal session: Accepted -> Session -> EOF updates Tx/Rx stats.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waitEOF := make(chan struct{})
+	sentCh := make(chan *proxy.ProxySRC, 4)
+	stream := &scriptedProxyStream{
+		ctx:     ctx,
+		waitEOF: waitEOF,
+		sentCh:  sentCh,
+		recvMsgs: []*proxy.ProxyDST{
+			{Status: proxy.ProxyStatus_Accepted, HeaderOrPayload: &proxy.ProxyDST_Header{Header: &proxy.ProxyDST_ProxyHeader{Addr: "127.0.0.1:9000"}}},
+			{Status: proxy.ProxyStatus_Session, HeaderOrPayload: &proxy.ProxyDST_Payload{Payload: []byte("reply-bytes")}},
+			{Status: proxy.ProxyStatus_EOF},
+		},
+	}
+	var out bytes.Buffer
+	f := NewForwarder(ctx, cancel, stream, &out, strings.NewReader("req-bytes"))
+	localAddr := make(chan string, 1)
+	startDone := make(chan error, 1)
+	go func() { startDone <- f.Start("example.com:80", localAddr) }()
+	if got := <-localAddr; got != "127.0.0.1:9000" {
+		t.Fatalf("localAddr = %q", got)
+	}
+	<-sentCh // handshake
+	<-sentCh // req-bytes payload
+	close(waitEOF)
+	if err := <-startDone; err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if out.String() != "reply-bytes" {
+		t.Fatalf("out = %q, want reply-bytes", out.String())
+	}
+	if f.Statistic.Tx.Load() != uint64(len("req-bytes")) || f.Statistic.Rx.Load() != uint64(len("reply-bytes")) {
+		t.Fatalf("stats = (tx=%d, rx=%d)", f.Statistic.Tx.Load(), f.Statistic.Rx.Load())
+	}
+
+	// Server Error status -> errServerRejected
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	errStream := &scriptedProxyStream{
+		ctx:      ctx2,
+		recvMsgs: []*proxy.ProxyDST{{Status: proxy.ProxyStatus_Error}},
+	}
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+	fErr := NewForwarder(ctx2, cancel2, errStream, io.Discard, pr)
+	if err := fErr.Start("example.com:80", make(chan string, 1)); !errors.Is(err, errServerRejected) && !errors.Is(err, transport.ErrServerError) {
+		t.Fatalf("Start() with ProxyStatus_Error = %v, want errServerRejected or ErrServerError", err)
+	}
+
+	// Accepted then abrupt stream error triggers Abort + errTunnelLost
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	abortStream := &scriptedProxyStream{
+		ctx: ctx3,
+		recvMsgs: []*proxy.ProxyDST{
+			{Status: proxy.ProxyStatus_Accepted, HeaderOrPayload: &proxy.ProxyDST_Header{Header: &proxy.ProxyDST_ProxyHeader{Addr: "127.0.0.1:1"}}},
+		},
+		recvErr: errors.New("reset"),
+	}
+	aw := &abortTrackingWriter{}
+	pr2, pw2 := io.Pipe()
+	defer func() { _ = pw2.Close() }()
+	fa := NewForwarder(ctx3, cancel3, abortStream, aw, pr2)
+	if err := fa.Start("example.com:80", make(chan string, 1)); !errors.Is(err, errTunnelLost) || !aw.aborted {
+		t.Fatalf("Start() abrupt reset = (err=%v, aborted=%v), want errTunnelLost + aborted", err, aw.aborted)
+	}
+
+	// copyTargetToSRC edge cases & pre-canceled CopyTargetToSRC
+	fc := NewForwarder(context.Background(), nil, &scriptedProxyStream{}, shortWriter{}, nil)
+	if err := fc.copyTargetToSRC(context.Background(), &proxy.ProxyDST{Status: proxy.ProxyStatus_Session}); !errors.Is(err, transport.ErrInvalidMessage) {
+		t.Fatalf("expected ErrInvalidMessage, got %v", err)
+	}
+	if err := fc.copyTargetToSRC(context.Background(), &proxy.ProxyDST{Status: proxy.ProxyStatus_Session, HeaderOrPayload: &proxy.ProxyDST_Payload{Payload: nil}}); !errors.Is(err, transport.ErrInvalidPayload) {
+		t.Fatalf("expected ErrInvalidPayload, got %v", err)
+	}
+	if err := fc.copyTargetToSRC(context.Background(), &proxy.ProxyDST{Status: proxy.ProxyStatus_Session, HeaderOrPayload: &proxy.ProxyDST_Payload{Payload: []byte("x")}}); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("expected ErrShortWrite, got %v", err)
+	}
+	if err := fc.copyTargetToSRC(context.Background(), &proxy.ProxyDST{Status: proxy.ProxyStatus_Accepted}); !errors.Is(err, transport.ErrInvalidMessage) {
+		t.Fatalf("expected ErrInvalidMessage on bad Accepted, got %v", err)
+	}
+	if err := fc.copyTargetToSRC(context.Background(), &proxy.ProxyDST{Status: proxy.ProxyStatus(99)}); err == nil {
+		t.Fatal("expected error for unknown ProxyStatus")
+	}
+
+	canceled, cancelFn := context.WithCancel(context.Background())
+	cancelFn()
+	if err := fc.CopyTargetToSRC(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CopyTargetToSRC(canceled) = %v, want context.Canceled", err)
 	}
 }

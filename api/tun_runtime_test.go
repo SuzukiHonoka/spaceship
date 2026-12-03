@@ -123,3 +123,19 @@ func TestServeTUNAcceptsInstalledMark(t *testing.T) {
 	}
 	t.Logf("device stage error: %v", err)
 }
+
+func TestServeTUNRejectsEmbeddedTUNAndResetIsIdle(t *testing.T) {
+	l := NewLauncher()
+	l.ResetTUNNetwork() // safe when no TUN is attached
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l.beginRun(ctx, false, true)
+	defer l.clearRunState()
+
+	fd := 0
+	err := l.ServeTUN(&client.TUN{FileDescriptor: &fd})
+	if err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("ServeTUN() when embedded = %v, want already running", err)
+	}
+}

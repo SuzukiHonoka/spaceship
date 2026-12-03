@@ -211,3 +211,102 @@ func TestHandleAssociate_ContextCancelStopsRelay(t *testing.T) {
 		t.Fatal("handleAssociate() did not return after context cancellation")
 	}
 }
+
+func TestHandleConnectIPAndReadAddrSpec(t *testing.T) {
+	// readAddrSpec IPv6 and truncated errors
+	v6 := append([]byte{ipv6Address}, net.ParseIP("2001:db8::1").To16()...)
+	v6 = append(v6, 0x01, 0xbb)
+	spec, err := readAddrSpec(bytes.NewReader(v6))
+	if err != nil || !spec.IP.Equal(net.ParseIP("2001:db8::1")) || spec.Port != 443 {
+		t.Fatalf("readAddrSpec(v6) = (%+v, %v)", spec, err)
+	}
+	for _, trunc := range [][]byte{
+		{},
+		{ipv4Address, 1, 2},
+		{ipv6Address, 1, 2},
+		{fqdnAddress},
+		{fqdnAddress, 5, 'a', 'b'},
+		{ipv4Address, 1, 2, 3, 4, 0},
+	} {
+		if _, err := readAddrSpec(bytes.NewReader(trunc)); err == nil {
+			t.Fatalf("readAddrSpec(%x) expected error", trunc)
+		}
+	}
+
+	// handleConnectIP: decisive CIDR block returns ruleFailure reply.
+	if err := router.SetRoutes(router.Routes{
+		{MatchType: router.TypeCIDR, Sources: []string{"198.51.100.0/24"}, Destination: router.EgressBlock},
+		{MatchType: router.TypeDefault, Destination: router.EgressDirect},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.SetRoutes(router.Routes{router.CloneRoute(router.RouteClientDefault)}) })
+
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = c2.Close() }()
+	s := &Server{}
+	req := &Request{
+		Version:  socks5Version,
+		Command:  ConnectCommand,
+		DestAddr: &AddrSpec{IP: net.ParseIP("198.51.100.5"), Port: 80},
+		bufConn:  bufio.NewReader(c1),
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.handleConnectIP(context.Background(), c1, req) }()
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(c2, reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply[1] != ruleFailure {
+		t.Fatalf("blocked IP reply = %d, want ruleFailure (%d)", reply[1], ruleFailure)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("handleConnectIP blocked err = %v", err)
+	}
+
+	// handleConnectIP: AdmitProxy fails when default route is proxy and RPC pool is uninitialized -> networkUnreachable.
+	if err := router.SetRoutes(router.Routes{
+		{MatchType: router.TypeDefault, Destination: router.EgressProxy},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p1, p2 := net.Pipe()
+	defer func() { _ = p1.Close(); _ = p2.Close() }()
+	reqProxy := &Request{
+		Version:  socks5Version,
+		Command:  ConnectCommand,
+		DestAddr: &AddrSpec{IP: net.ParseIP("8.8.8.8"), Port: 443},
+		bufConn:  bufio.NewReader(p1),
+	}
+	done2 := make(chan error, 1)
+	go func() { done2 <- s.handleConnectIP(context.Background(), p1, reqProxy) }()
+	if _, err := io.ReadFull(p2, reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply[1] != networkUnreachable {
+		t.Fatalf("unadmitted proxy IP reply = %d, want networkUnreachable (%d)", reply[1], networkUnreachable)
+	}
+	if err := <-done2; err != nil {
+		t.Fatalf("handleConnectIP unadmitted err = %v", err)
+	}
+
+	// handleAssociate when no route supports UDP -> commandNotSupported.
+	if err := router.SetRoutes(router.Routes{
+		{MatchType: router.TypeDefault, Destination: router.EgressBlackHole},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a1, a2 := net.Pipe()
+	defer func() { _ = a1.Close(); _ = a2.Close() }()
+	done3 := make(chan error, 1)
+	go func() { done3 <- s.handleAssociate(context.Background(), a1, &Request{}) }()
+	if _, err := io.ReadFull(a2, reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply[1] != commandNotSupported {
+		t.Fatalf("associate without UDP route reply = %d, want commandNotSupported (%d)", reply[1], commandNotSupported)
+	}
+	if err := <-done3; err != nil {
+		t.Fatalf("handleAssociate err = %v", err)
+	}
+}

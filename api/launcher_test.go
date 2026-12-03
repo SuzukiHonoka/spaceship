@@ -387,3 +387,125 @@ func TestStopIdempotent(t *testing.T) {
 	l.Stop()
 	l.Stop() // must not panic on double close of sigStop
 }
+
+func TestLaunchClientStartsAllListenersAndStopsCleanly(t *testing.T) {
+	t.Cleanup(transport.EnableIPv6)
+
+	serverAddr, stopServer := startTestServer(t)
+	t.Cleanup(stopServer)
+
+	socksAddr := pickFreeAddr(t)
+	httpAddr := pickFreeAddr(t)
+	dnsProbe, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsAddr := dnsProbe.LocalAddr().String()
+	_ = dnsProbe.Close()
+	sockDir, err := os.MkdirTemp("", "sp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	unixSock := filepath.Join(sockDir, "s.sock")
+
+	l := NewLauncher()
+	l.SkipInternalLogging()
+	cfg := &config.MixedConfig{
+		Role: config.RoleClient,
+		Client: &client.Client{
+			ServerAddr:      serverAddr,
+			UUID:            testUserUUID,
+			ListenSocks:     socksAddr,
+			ListenSocksUnix: unixSock,
+			ListenHttp:      httpAddr,
+			ListenDns:       dnsAddr,
+			BasicAuth:       []string{"user:pass"},
+			SOCKS: &client.SOCKS{
+				MaxConnections:   16,
+				HandshakeTimeout: 5,
+			},
+			Mux: 1,
+		},
+		Server: &server.Server{},
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- l.Launch(cfg) }()
+
+	waitDialable(t, socksAddr)
+	waitDialable(t, httpAddr)
+	l.Stop()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Launch(client) error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("client Launch did not stop")
+	}
+}
+
+func TestLaunchClientValidationAndBindErrors(t *testing.T) {
+	t.Cleanup(transport.EnableIPv6)
+
+	t.Run("invalid uuid", func(t *testing.T) {
+		l := NewLauncher()
+		l.SkipInternalLogging()
+		err := l.Launch(&config.MixedConfig{
+			Role: config.RoleClient,
+			Client: &client.Client{
+				ServerAddr: "127.0.0.1:1",
+				UUID:       "not-a-uuid",
+				Mux:        1,
+			},
+			Server: &server.Server{},
+		})
+		if err == nil {
+			t.Fatal("Launch() accepted invalid UUID")
+		}
+	})
+
+	t.Run("bad dns listen address", func(t *testing.T) {
+		serverAddr, stopServer := startTestServer(t)
+		t.Cleanup(stopServer)
+
+		l := NewLauncher()
+		l.SkipInternalLogging()
+		err := l.Launch(&config.MixedConfig{
+			Role: config.RoleClient,
+			Client: &client.Client{
+				ServerAddr: serverAddr,
+				UUID:       testUserUUID,
+				ListenDns:  "invalid-addr-no-port",
+				Mux:        1,
+			},
+			Server: &server.Server{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "serve dns failed") {
+			t.Fatalf("Launch() error = %v, want serve dns failure", err)
+		}
+	})
+
+	t.Run("bad socks listen address", func(t *testing.T) {
+		serverAddr, stopServer := startTestServer(t)
+		t.Cleanup(stopServer)
+
+		l := NewLauncher()
+		l.SkipInternalLogging()
+		err := l.Launch(&config.MixedConfig{
+			Role: config.RoleClient,
+			Client: &client.Client{
+				ServerAddr:  serverAddr,
+				UUID:        testUserUUID,
+				ListenSocks: "127.0.0.1:99999",
+				Mux:         1,
+			},
+			Server: &server.Server{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "serve socks failed") {
+			t.Fatalf("Launch() error = %v, want serve socks failure", err)
+		}
+	})
+}

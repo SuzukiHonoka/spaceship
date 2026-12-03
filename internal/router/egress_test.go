@@ -1,7 +1,11 @@
 package router
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net"
+	"strings"
 	"testing"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
@@ -420,5 +424,80 @@ func TestRecoveredNameCannotOpenBlockedAddress(t *testing.T) {
 			}
 			_ = tr.Close()
 		})
+	}
+}
+
+type fakeAdmittedSession struct {
+	closed bool
+}
+
+func (f *fakeAdmittedSession) String() string { return "fake-admitted" }
+func (f *fakeAdmittedSession) Dial(string, string) (net.Conn, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeAdmittedSession) Close() error { f.closed = true; return nil }
+func (f *fakeAdmittedSession) Proxy(context.Context, string, chan<- string, io.Writer, io.Reader) error {
+	return nil
+}
+
+func TestEgressHelpersAndDialEgress(t *testing.T) {
+	if got := DialHost(&direct.Direct{}, "1.2.3.4", "example.com"); got != "1.2.3.4" {
+		t.Fatalf("DialHost(direct) = %q, want IP", got)
+	}
+	if got := DialHost(&blackhole.BlackHole{}, "1.2.3.4", "example.com"); got != "1.2.3.4" {
+		t.Fatalf("DialHost(blackhole) = %q, want IP", got)
+	}
+	if got := DialHost(&forward.Forward{}, "1.2.3.4", "example.com"); got != "example.com" {
+		t.Fatalf("DialHost(forward) = %q, want hostname", got)
+	}
+	if got := DialHost(&forward.Forward{}, "1.2.3.4", ""); got != "1.2.3.4" {
+		t.Fatalf("DialHost(empty name) = %q, want IP", got)
+	}
+
+	if got := HostForEgress(EgressDirect, "1.2.3.4", "example.com"); got != "1.2.3.4" {
+		t.Fatalf("HostForEgress(direct) = %q", got)
+	}
+	if got := HostForEgress(EgressProxy, "1.2.3.4", "example.com"); got != "example.com" {
+		t.Fatalf("HostForEgress(proxy) = %q", got)
+	}
+
+	if EgressDirect.TransportName() != direct.TransportName ||
+		EgressProxy.TransportName() == "" ||
+		EgressForward.TransportName() != forward.TransportName ||
+		EgressBlackHole.TransportName() != blackhole.TransportName ||
+		Egress("custom").TransportName() != "custom" {
+		t.Fatal("TransportName returned unexpected values")
+	}
+
+	if _, err := EgressUnknown.GetTransport(); err == nil {
+		t.Fatal("EgressUnknown.GetTransport expected error")
+	}
+	if _, err := EgressBlock.GetTransport(); !errors.Is(err, transport.ErrBlocked) {
+		t.Fatalf("EgressBlock.GetTransport = %v, want ErrBlocked", err)
+	}
+	if _, err := Egress("bogus").GetTransport(); err == nil {
+		t.Fatal("unimplemented egress expected error")
+	}
+
+	if _, err := AdmitProxy(context.Background()); err == nil {
+		t.Fatal("AdmitProxy expected error when RPC pool is uninitialized")
+	}
+
+	// DialEgress with admitted session and EgressProxy calls Proxy on admitted directly.
+	admitted := &fakeAdmittedSession{}
+	if err := DialEgress(context.Background(), admitted, EgressProxy, "example.com:80", nil, io.Discard, strings.NewReader("")); err != nil {
+		t.Fatalf("DialEgress(EgressProxy) error = %v", err)
+	}
+	if admitted.closed {
+		t.Fatal("DialEgress(EgressProxy) should not prematurely close admitted before Proxy")
+	}
+
+	// DialEgress with non-proxy egress closes admitted and uses the target egress transport.
+	admitted2 := &fakeAdmittedSession{}
+	if err := DialEgress(context.Background(), admitted2, EgressBlackHole, "example.com:80", make(chan string, 1), io.Discard, strings.NewReader("")); err != nil {
+		t.Fatalf("DialEgress(EgressBlackHole) error = %v", err)
+	}
+	if !admitted2.closed {
+		t.Fatal("DialEgress(EgressBlackHole) did not close unused admitted session")
 	}
 }

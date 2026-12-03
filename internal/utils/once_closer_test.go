@@ -88,3 +88,67 @@ func TestOnceNetConnConcurrentClose(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+type abortableTestConn struct {
+	net.Conn
+	aborted int
+	closed  int
+}
+
+func (c *abortableTestConn) Abort() error { c.aborted++; return nil }
+func (c *abortableTestConn) Close() error { c.closed++; return nil }
+
+type lingerTestConn struct {
+	net.Conn
+	linger []int
+	closed int
+}
+
+func (c *lingerTestConn) SetLinger(sec int) error { c.linger = append(c.linger, sec); return nil }
+func (c *lingerTestConn) Close() error            { c.closed++; return nil }
+
+func TestOnceNetConnNilUnwrapAndAbort(t *testing.T) {
+	if OnceNetConn(nil) != nil {
+		t.Fatal("OnceNetConn(nil) should return nil")
+	}
+	if OnceReadWriteCloser(nil) != nil {
+		t.Fatal("OnceReadWriteCloser(nil) should return nil")
+	}
+	rwc := OnceReadWriteCloser(&countCloser{})
+	if OnceReadWriteCloser(rwc) != rwc {
+		t.Fatal("OnceReadWriteCloser should not re-wrap")
+	}
+
+	c1, c2 := net.Pipe()
+	defer func() { _ = c2.Close() }()
+	oc := OnceNetConn(c1)
+	if oc.(*onceConn).Unwrap() != c1 {
+		t.Fatal("Unwrap() did not return underlying conn")
+	}
+	_ = oc.Close()
+
+	// Abortable inner conn
+	p1, p2 := net.Pipe()
+	defer func() { _ = p2.Close() }()
+	ac := &abortableTestConn{Conn: p1}
+	oac := OnceNetConn(ac).(*onceConn)
+	if err := oac.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	_ = oac.Close()
+	if ac.aborted != 1 || ac.closed != 0 {
+		t.Fatalf("abort/close = (%d, %d), want (1, 0)", ac.aborted, ac.closed)
+	}
+
+	// SetLinger(0) fallback
+	l1, l2 := net.Pipe()
+	defer func() { _ = l2.Close() }()
+	lc := &lingerTestConn{Conn: l1}
+	olc := OnceNetConn(lc).(*onceConn)
+	if err := olc.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if len(lc.linger) != 1 || lc.linger[0] != 0 || lc.closed != 1 {
+		t.Fatalf("linger/close = (%v, %d), want ([0], 1)", lc.linger, lc.closed)
+	}
+}

@@ -2,7 +2,6 @@ package utils
 
 import (
 	"fmt"
-	"net"
 
 	proto "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/proto"
 	"github.com/miekg/dns"
@@ -89,50 +88,4 @@ func ConvertProtoToRRSlice(protoRRs []*proto.RR_Record) ([]dns.RR, error) {
 	}
 
 	return rrs, nil
-}
-
-// CreateBasicRRFromTypeAndIP creates basic A/AAAA records for simple IP resolution
-// This is a helper function for basic IP-only responses
-func CreateBasicRRFromTypeAndIP(name string, qtype uint16, ip net.IP, ttl uint32) dns.RR {
-	header := dns.RR_Header{
-		Name:   dns.Fqdn(name),
-		Rrtype: qtype,
-		Class:  dns.ClassINET,
-		Ttl:    ttl,
-	}
-
-	switch qtype {
-	case dns.TypeA:
-		if ipv4 := ip.To4(); ipv4 != nil {
-			return &dns.A{
-				Hdr: header,
-				A:   ipv4,
-			}
-		}
-	case dns.TypeAAAA:
-		if ipv6 := ip.To16(); ipv6 != nil && ip.To4() == nil {
-			return &dns.AAAA{
-				Hdr:  header,
-				AAAA: ipv6,
-			}
-		}
-	}
-
-	return nil
-}
-
-// GetRRTypeString returns human-readable DNS record type string
-func GetRRTypeString(rrtype uint16) string {
-	if typeStr, ok := dns.TypeToString[rrtype]; ok {
-		return typeStr
-	}
-	return fmt.Sprintf("TYPE%d", rrtype)
-}
-
-// GetRRClassString returns human-readable DNS class string
-func GetRRClassString(class uint16) string {
-	if classStr, ok := dns.ClassToString[class]; ok {
-		return classStr
-	}
-	return fmt.Sprintf("CLASS%d", class)
 }

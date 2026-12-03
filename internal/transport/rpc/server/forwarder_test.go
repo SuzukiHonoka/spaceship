@@ -420,3 +420,184 @@ func TestIsUDPNetwork(t *testing.T) {
 		t.Error("isUDPNetwork(tcp) = true, want false")
 	}
 }
+
+type forwarderStreamMock struct {
+	ctx     context.Context
+	recvCh  chan *proto.ProxySRC
+	sentCh  chan *proto.ProxyDST
+	sendErr error
+}
+
+func newForwarderStreamMock(ctx context.Context) *forwarderStreamMock {
+	return &forwarderStreamMock{
+		ctx:    ctx,
+		recvCh: make(chan *proto.ProxySRC, 8),
+		sentCh: make(chan *proto.ProxyDST, 16),
+	}
+}
+
+func (m *forwarderStreamMock) Send(dst *proto.ProxyDST) error {
+	if m.sendErr != nil {
+		return m.sendErr
+	}
+	cloned := &proto.ProxyDST{Status: dst.Status}
+	switch v := dst.HeaderOrPayload.(type) {
+	case *proto.ProxyDST_Header:
+		cloned.HeaderOrPayload = &proto.ProxyDST_Header{Header: &proto.ProxyDST_ProxyHeader{Addr: v.Header.GetAddr()}}
+	case *proto.ProxyDST_Payload:
+		cloned.HeaderOrPayload = &proto.ProxyDST_Payload{Payload: append([]byte(nil), v.Payload...)}
+	}
+	select {
+	case m.sentCh <- cloned:
+		return nil
+	case <-m.ctx.Done():
+		return m.ctx.Err()
+	}
+}
+
+func (m *forwarderStreamMock) Recv() (*proto.ProxySRC, error) {
+	select {
+	case msg, ok := <-m.recvCh:
+		if !ok {
+			return nil, io.EOF
+		}
+		return msg, nil
+	case <-m.ctx.Done():
+		return nil, m.ctx.Err()
+	}
+}
+
+func (m *forwarderStreamMock) RecvMsg(v any) error {
+	msg, err := m.Recv()
+	if err != nil {
+		return err
+	}
+	dst := v.(*proto.ProxySRC)
+	dst.HeaderOrPayload = msg.HeaderOrPayload
+	return nil
+}
+
+func (m *forwarderStreamMock) SendMsg(any) error            { return nil }
+func (m *forwarderStreamMock) SetHeader(metadata.MD) error  { return nil }
+func (m *forwarderStreamMock) SendHeader(metadata.MD) error { return nil }
+func (m *forwarderStreamMock) SetTrailer(metadata.MD)       {}
+func (m *forwarderStreamMock) Context() context.Context     { return m.ctx }
+
+func TestForwarderStartTCPAndUDP(t *testing.T) {
+	if err := router.SetRoutes(router.Routes{
+		{MatchType: router.TypeDefault, Destination: router.EgressDirect},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// TCP echo round-trip via Forwarder.Start()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := newForwarderStreamMock(ctx)
+	stream.recvCh <- &proto.ProxySRC{
+		HeaderOrPayload: &proto.ProxySRC_Header{
+			Header: &proto.ProxySRC_ProxyHeader{Addr: ln.Addr().String(), Network: proto.Network_TCP},
+		},
+	}
+	stream.recvCh <- &proto.ProxySRC{
+		HeaderOrPayload: &proto.ProxySRC_Payload{Payload: []byte("tcp-hi")},
+	}
+
+	f := NewForwarder(ctx, stream)
+	startDone := make(chan error, 1)
+	go func() { startDone <- f.Start() }()
+
+	ack := <-stream.sentCh
+	if ack.Status != proto.ProxyStatus_Accepted {
+		t.Fatalf("first status = %v, want Accepted", ack.Status)
+	}
+	data := <-stream.sentCh
+	if string(data.GetPayload()) != "tcp-hi" {
+		t.Fatalf("echoed payload = %q, want tcp-hi", data.GetPayload())
+	}
+	stream.recvCh <- &proto.ProxySRC{
+		HeaderOrPayload: &proto.ProxySRC_Payload{Payload: nil}, // TCP EOF signal
+	}
+	<-startDone
+	if f.TargetFailed() {
+		t.Fatal("TargetFailed() should be false on context/close")
+	}
+
+	// UDP round-trip including zero-length datagram
+	udpEcho, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udpEcho.Close() }()
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, addr, err := udpEcho.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n > 0 {
+				_, _ = udpEcho.WriteToUDP(buf[:n], addr)
+			}
+		}
+	}()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	uStream := newForwarderStreamMock(ctx2)
+	uStream.recvCh <- &proto.ProxySRC{
+		HeaderOrPayload: &proto.ProxySRC_Header{
+			Header: &proto.ProxySRC_ProxyHeader{Addr: udpEcho.LocalAddr().String(), Network: proto.Network_UDP},
+		},
+	}
+	uStream.recvCh <- &proto.ProxySRC{
+		HeaderOrPayload: &proto.ProxySRC_Payload{Payload: []byte{}}, // empty UDP datagram is valid
+	}
+	uStream.recvCh <- &proto.ProxySRC{
+		HeaderOrPayload: &proto.ProxySRC_Payload{Payload: []byte("udp-hi")},
+	}
+
+	fu := NewForwarder(ctx2, uStream)
+	uDone := make(chan error, 1)
+	go func() { uDone <- fu.Start() }()
+	<-uStream.sentCh // Accepted
+	gotUDP := <-uStream.sentCh
+	if string(gotUDP.GetPayload()) != "udp-hi" {
+		t.Fatalf("UDP echoed = %q, want udp-hi", gotUDP.GetPayload())
+	}
+	close(uStream.recvCh)
+	cancel2()
+	<-uDone
+
+	// Error helpers + TargetFailed on non-EOF read error
+	se := errStreamSend{err: errors.New("send boom")}
+	if se.Error() != "send boom" || se.Unwrap() == nil {
+		t.Fatalf("errStreamSend methods unexpected: %v", se)
+	}
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	badStream := newForwarderStreamMock(ctx3)
+	badStream.recvCh <- &proto.ProxySRC{HeaderOrPayload: &proto.ProxySRC_Payload{Payload: []byte("not-header")}}
+	fb := NewForwarder(ctx3, badStream)
+	if err := fb.Start(); !errors.Is(err, transport.ErrInvalidMessage) {
+		t.Fatalf("Start with non-header first msg = %v, want ErrInvalidMessage", err)
+	}
+}

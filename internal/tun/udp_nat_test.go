@@ -18,6 +18,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // testNetTranslatingSession wraps a real direct MultiPacketConn, mapping
@@ -465,4 +466,106 @@ func TestUDPNAT_QUICInitialSNIDomainRouting(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for QUIC SNI route lookup")
 	}
+}
+
+func TestUDPNATManager_CachesEvictionAndADMode(t *testing.T) {
+	service, _, _ := newLinkedService(t, Config{
+		MaxConnections: 2,
+		MaxUDPSessions: 1,
+		UDPMapping:     UDPMappingAD,
+		UDPFiltering:   UDPFilteringAD,
+		UDPIdleTimeout: 50 * time.Millisecond,
+	})
+	m := service.udpNAT
+
+	// Nil receiver guards
+	var nilMgr *udpNATManager
+	if _, ok := nilMgr.lookupFlow(udpNATFlowKey{}); ok {
+		t.Fatal("nilMgr.lookupFlow should return false")
+	}
+	if handled, ok := nilMgr.handlePacket(stack.TransportEndpointID{}, nil, netip.AddrPort{}, nil, "", udpNATFlowKey{}, ""); handled || ok {
+		t.Fatal("nilMgr.handlePacket should return false, false")
+	}
+
+	// newUDPNATFlowKey + sessionKey with invalid vs valid RemoteAddress
+	if _, ok := newUDPNATFlowKey(stack.TransportEndpointID{}, netip.AddrPort{}); ok {
+		t.Fatal("expected false for empty RemoteAddress")
+	}
+	if _, ok := m.sessionKey(stack.TransportEndpointID{}, netip.AddrPort{}, "direct"); ok {
+		t.Fatal("expected false for empty RemoteAddress in sessionKey")
+	}
+
+	id := stack.TransportEndpointID{
+		RemoteAddress: tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
+		RemotePort:    40000,
+	}
+	dst1 := netip.MustParseAddrPort("198.51.100.1:53")
+	dst2 := netip.MustParseAddrPort("198.51.100.2:53")
+	k1, ok := m.sessionKey(id, dst1, "direct")
+	k2, _ := m.sessionKey(id, dst2, "direct")
+	if !ok || k1 == k2 {
+		t.Fatalf("UDPMappingAD should distinguish dstAddr in sessionKey: k1=%+v k2=%+v", k1, k2)
+	}
+
+	// Flow cache update, capacity eviction, and expiry
+	fk0, _ := newUDPNATFlowKey(id, dst1)
+	m.mu.Lock()
+	for i := range udpNATFlowCacheCapacity + 2 {
+		fk := udpNATFlowKey{
+			clientAddr: fk0.clientAddr,
+			clientPort: uint16(10000 + i),
+			dst:        dst1,
+		}
+		m.recordFlowLocked(fk, "direct", "a")
+	}
+	// Update existing flow entry
+	m.recordFlowLocked(udpNATFlowKey{clientAddr: fk0.clientAddr, clientPort: uint16(10000 + udpNATFlowCacheCapacity), dst: dst1}, "proxy", "b")
+	if len(m.flows) != udpNATFlowCacheCapacity {
+		m.mu.Unlock()
+		t.Fatalf("flows len = %d, want %d", len(m.flows), udpNATFlowCacheCapacity)
+	}
+	m.mu.Unlock()
+
+	latestFK := udpNATFlowKey{clientAddr: fk0.clientAddr, clientPort: uint16(10000 + udpNATFlowCacheCapacity), dst: dst1}
+	if got, ok := m.lookupFlow(latestFK); !ok || got.egressClass != "proxy" {
+		t.Fatalf("lookupFlow = (%+v, %v), want proxy", got, ok)
+	}
+	time.Sleep(70 * time.Millisecond)
+	if _, ok := m.lookupFlow(latestFK); ok {
+		t.Fatal("expected expired flow to miss")
+	}
+
+	// Legacy fallback TTL expiry
+	m.markLegacyFallback("proxy")
+	if !m.inLegacyFallback("proxy") {
+		t.Fatal("expected inLegacyFallback(proxy) = true")
+	}
+	if m.enqueueExisting(id, dst1, "proxy", []byte("x")) {
+		t.Fatal("enqueueExisting should return false during legacy fallback")
+	}
+	m.mu.Lock()
+	m.legacyUntil["proxy"] = time.Now().Add(-time.Second)
+	m.mu.Unlock()
+	if m.inLegacyFallback("proxy") {
+		t.Fatal("expected expired legacy fallback to return false")
+	}
+
+	// LRU eviction in getOrCreateSession when MaxUDPSessions == 1
+	s1, created1, admitted1, fb1 := m.getOrCreateSession(k1, id, ipv4.ProtocolNumber, "udp4", fk0, "", dst1, []byte("p1"))
+	if !created1 || !admitted1 || fb1 {
+		t.Fatalf("first session = (%v,%v,%v), want (true,true,false)", created1, admitted1, fb1)
+	}
+	// Existing session hit
+	_, createdSame, admittedSame, _ := m.getOrCreateSession(k1, id, ipv4.ProtocolNumber, "udp4", fk0, "", dst1, []byte("p1b"))
+	if createdSame || !admittedSame {
+		t.Fatalf("existing session = (%v,%v), want (false,true)", createdSame, admittedSame)
+	}
+	// Second distinct key evicts k1 via adoptFlow LRU path
+	fk2, _ := newUDPNATFlowKey(id, dst2)
+	s2, created2, admitted2, fb2 := m.getOrCreateSession(k2, id, ipv4.ProtocolNumber, "udp4", fk2, "", dst2, []byte("p2"))
+	if !created2 || !admitted2 || fb2 {
+		t.Fatalf("evicting session = (%v,%v,%v), want (true,true,false)", created2, admitted2, fb2)
+	}
+	m.finishSession(s1)
+	m.finishSession(s2)
 }
