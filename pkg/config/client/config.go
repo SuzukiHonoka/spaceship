@@ -56,8 +56,9 @@ type Pool struct {
 	// transfers this many MiB (Tx+Rx, jittered ±20%). Zero disables it.
 	MaxConnBytesMiB int `json:"max_conn_bytes_mib,omitempty"`
 	// DrainTimeout bounds how many seconds a degraded draining connection waits
-	// for active streams to finish before forced close. Zero selects the
-	// default (60s).
+	// for active streams to finish before forced close. Zero drains passively
+	// until in-flight streams finish naturally (dead peers are still reaped by
+	// gRPC keepalive and TCP_USER_TIMEOUT).
 	DrainTimeout int `json:"drain_timeout,omitempty"`
 }
 

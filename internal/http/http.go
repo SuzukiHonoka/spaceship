@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
@@ -202,6 +203,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 
 	proxyLocalAddr := make(chan string)
 	proxyDone := make(chan struct{})
+	var handshakeDone atomic.Bool
 	errGroup.Go(func() error {
 		defer close(proxyDone)
 		err := route.Proxy(ctx, addr, proxyLocalAddr, client, pr)
@@ -211,14 +213,15 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		//    pw.Write() to return io.ErrClosedPipe immediately, regardless of
 		//    whether data arrived between the conn.Read() and pw.Write() calls.
 		//
-		// 2. Stuck in client.Read(): setting a past deadline on the hijacked
-		//    connection causes the blocked Read to return a timeout error.
+		// 2. Stuck in client.Read(): setting a past read deadline on the hijacked
+		//    connection causes the blocked Read to return a timeout error without
+		//    preventing a pre-handshake 503 error response write.
 		//
 		// Order matters — close the pipe first so that if client.Read() returns
 		// data before the deadline kicks in, the subsequent pw.Write() still
 		// unblocks (rather than blocking on a now-unread pipe).
 		_ = pr.Close()
-		_ = client.SetDeadline(time.Now())
+		_ = client.SetReadDeadline(time.Now())
 		return err
 	})
 
@@ -228,6 +231,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		if !ok || localAddr == "" {
 			return transport.ErrProxyHandshakeFailed
 		}
+		handshakeDone.Store(true)
 		return nil
 	})
 
@@ -253,7 +257,14 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err = errGroup.Wait(); err != nil {
-		ServeProxyError(client, r.Host, err)
+		// Once the upstream session was accepted, the origin may already have
+		// written response bytes (or the transport already reset/closed client
+		// via Abort). Only write a 503 status line before handshake completion.
+		var errOut io.Writer = client
+		if handshakeDone.Load() {
+			errOut = nil
+		}
+		ServeProxyError(errOut, r.Host, err)
 	}
 }
 
@@ -379,6 +390,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// actual proxy
 	errGroup, ctx := errgroup.WithContext(s.ctx)
 
+	var established atomic.Bool
 	proxyLocalAddr := make(chan string)
 	errGroup.Go(func() error {
 		return route.Proxy(ctx, addr, proxyLocalAddr, downstream, src)
@@ -395,6 +407,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		if _, err = client.Write(MessageConnectionEstablished); err != nil {
 			return fmt.Errorf("send connection established failed: %w", err)
 		}
+		established.Store(true)
 		// Release only after the 200 is written. errgroup cancels the session
 		// after this function returns, so releasing on a failed exit would
 		// open a window for tunnel bytes to reach the client ahead of the
@@ -405,7 +418,14 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// wait for proxy to finish
 	if err = errGroup.Wait(); err != nil {
-		ServeProxyError(client, r.Host, err)
+		// The 200 already ended HTTP framing (and a mid-tunnel transport failure
+		// already reset/closed client via Abort). Never write a 503 status line
+		// into an established tunnel.
+		var errOut io.Writer = client
+		if established.Load() {
+			errOut = nil
+		}
+		ServeProxyError(errOut, r.Host, err)
 	}
 }
 

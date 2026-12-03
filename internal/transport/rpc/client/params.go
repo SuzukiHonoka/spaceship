@@ -17,7 +17,6 @@ const (
 	defaultRTTInflationDelta   = 150 * time.Millisecond
 	defaultWriteStallLimit     = 4 * time.Second
 	defaultDegradedStrikeLimit = 3
-	defaultDrainTimeout        = 60 * time.Second
 	defaultSlotCooldown        = 60 * time.Second
 	defaultCanaryCooldownBase  = 30 * time.Second
 	defaultCanaryCooldownMax   = 5 * time.Minute
@@ -39,8 +38,10 @@ type PoolPolicy struct {
 	// volume-based rotation.
 	MaxConnBytes uint64
 	// DrainTimeout caps how long a degraded draining connection waits for
-	// in-flight streams to finish before forced close. Zero selects the default
-	// (60s). Negative values disable forced close (drain passively forever).
+	// in-flight streams to finish before forced close. Zero or negative values
+	// disable forced close so rotated connections drain passively until their
+	// in-flight streams finish naturally (dead peers are still reaped by gRPC
+	// keepalive and TCP_USER_TIMEOUT).
 	DrainTimeout time.Duration
 
 	// Tuning fields below default to production values when zero. Tests override
@@ -83,9 +84,6 @@ func normalizePoolPolicy(p PoolPolicy) PoolPolicy {
 	}
 	if p.StrikeLimit <= 0 {
 		p.StrikeLimit = defaultDegradedStrikeLimit
-	}
-	if p.DrainTimeout == 0 {
-		p.DrainTimeout = defaultDrainTimeout
 	}
 	if p.SlotCooldown <= 0 {
 		p.SlotCooldown = defaultSlotCooldown

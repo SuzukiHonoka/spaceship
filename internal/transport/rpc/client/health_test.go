@@ -278,6 +278,53 @@ func TestRotateAbortsWhenReplacementNotReady(t *testing.T) {
 	}
 }
 
+func TestDefaultPolicyDrainsPassively(t *testing.T) {
+	if got := DefaultPoolPolicy().DrainTimeout; got != 0 {
+		t.Fatalf("DefaultPoolPolicy().DrainTimeout = %v, want 0 (passive drain)", got)
+	}
+
+	params := newQueueTestParams()
+	params.Policy = PoolPolicy{
+		DisableDegradationDetection: true,
+	}
+	q := NewConnQueue(1, params)
+	q.skipReadyWait = true
+	q.newWrapperWithFresh = func(bool) (*ConnWrapper, error) {
+		return newQueueTestWrapper(t, 0), nil
+	}
+	defer q.Destroy()
+
+	old := newQueueTestWrapper(t, 1)
+	q.Add(old)
+	_, doneOld, err := q.GetConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, rotated, err := q.rotateConn(context.Background(), old, rotateReasonDegraded, true); err != nil || !rotated {
+		t.Fatalf("rotateConn failed: rotated=%v err=%v", rotated, err)
+	}
+	q.mu.RLock()
+	timer, present := q.draining[old]
+	q.mu.RUnlock()
+	if !present {
+		t.Fatal("expected old wrapper in draining map")
+	}
+	if timer != nil {
+		t.Fatal("expected nil forced-close timer under default passive drain policy")
+	}
+	if old.getState() == connectivity.Shutdown {
+		t.Fatal("old wrapper closed while stream still active")
+	}
+
+	if err := doneOld(); err != nil {
+		t.Fatal(err)
+	}
+	waitCondition(t, 2*time.Second, "passive drain close after Done", func() bool {
+		return old.getState() == connectivity.Shutdown && q.GetDrainingCount() == 0
+	})
+}
+
 func TestDrainTimeoutForceClosesStalledWrapper(t *testing.T) {
 	params := newQueueTestParams()
 	params.Policy = PoolPolicy{
@@ -312,6 +359,7 @@ func TestDestroyStopsHealthMonitorAndDrainingWrappers(t *testing.T) {
 	params := newQueueTestParams()
 	params.Policy = PoolPolicy{
 		CheckInterval: 10 * time.Millisecond,
+		DrainTimeout:  time.Minute,
 	}
 	q := NewConnQueue(2, params)
 	q.skipReadyWait = true

@@ -480,3 +480,73 @@ func TestHandle_ConnectNoRoute(t *testing.T) {
 		t.Fatalf("code = %d, want 503 for missing route", rr.Code)
 	}
 }
+
+func TestHandleConnect_No503AfterEstablished(t *testing.T) {
+	if err := router.SetRoutes(router.Routes{
+		{MatchType: router.TypeDefault, Destination: router.EgressDirect},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Origin accepts the connection and immediately sends TCP RST so the direct
+	// transport reports a mid-tunnel error after 200 Connection Established.
+	origin, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = origin.Close() })
+	go func() {
+		c, err := origin.Accept()
+		if err != nil {
+			return
+		}
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		_ = c.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxy := New(ctx, &Config{})
+
+	addr := freeHTTPAddr(t)
+	errCh := make(chan error, 1)
+	go func() { errCh <- proxy.ListenAndServe("tcp", addr) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-errCh:
+		case <-time.After(2 * time.Second):
+		}
+	})
+	waitHTTP(t, addr)
+
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	target := origin.Addr().String()
+	if _, err := conn.Write([]byte("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := nethttp.ReadResponse(br, &nethttp.Request{Method: nethttp.MethodConnect})
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != nethttp.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	buf := make([]byte, 256)
+	n, _ := br.Read(buf)
+	got := buf[:n]
+	if bytes.HasPrefix(got, []byte("HTTP/1.")) || bytes.Contains(got, []byte("503 Service Unavailable")) {
+		t.Fatalf("bytes after 200 = %q, want no 503 status line", got)
+	}
+}
