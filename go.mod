@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	github.com/google/nftables v0.3.0
 	github.com/google/uuid v1.6.0
-	github.com/miekg/dns v1.1.73
+	github.com/miekg/dns v1.1.74
 	github.com/refraction-networking/utls v1.8.2
 	github.com/vishvananda/netlink v1.3.1
 	golang.org/x/crypto v0.59.0
