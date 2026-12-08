@@ -488,8 +488,12 @@ func TestHandleConnect_No503AfterEstablished(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Origin accepts the connection and immediately sends TCP RST so the direct
-	// transport reports a mid-tunnel error after 200 Connection Established.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resetOrigin := make(chan struct{})
+
+	// Wait until the client has received 200 before sending a TCP reset.
+	// Otherwise the reset can race the initial dial and cause a legitimate 503.
 	origin, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -500,14 +504,16 @@ func TestHandleConnect_No503AfterEstablished(t *testing.T) {
 		if err != nil {
 			return
 		}
-		if tc, ok := c.(*net.TCPConn); ok {
-			_ = tc.SetLinger(0)
+		defer func() { _ = c.Close() }()
+		select {
+		case <-resetOrigin:
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+		case <-ctx.Done():
 		}
-		_ = c.Close()
 	}()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	proxy := New(ctx, &Config{})
 
 	addr := freeHTTPAddr(t)
@@ -543,10 +549,14 @@ func TestHandleConnect_No503AfterEstablished(t *testing.T) {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 
+	close(resetOrigin)
 	buf := make([]byte, 256)
-	n, _ := br.Read(buf)
-	got := buf[:n]
-	if bytes.HasPrefix(got, []byte("HTTP/1.")) || bytes.Contains(got, []byte("503 Service Unavailable")) {
-		t.Fatalf("bytes after 200 = %q, want no 503 status line", got)
+	n, readErr := br.Read(buf)
+	if n != 0 {
+		t.Fatalf("bytes after 200 = %q, want tunnel to close without sending more bytes", buf[:n])
+	}
+	var netErr net.Error
+	if readErr == nil || (errors.As(readErr, &netErr) && netErr.Timeout()) {
+		t.Fatalf("expected tunnel to close after reset, got %v", readErr)
 	}
 }
