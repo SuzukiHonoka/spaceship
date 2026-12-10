@@ -274,7 +274,9 @@ func (w *abortTrackingWriter) Abort() error {
 
 func TestForwarder_StartStatusesStatsAndAbort(t *testing.T) {
 	// Normal session: Accepted -> Session -> EOF updates Tx/Rx stats.
-	ctx, cancel := context.WithCancel(context.Background())
+	deadline, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(deadline)
 	defer cancel()
 	waitEOF := make(chan struct{})
 	sentCh := make(chan *proxy.ProxySRC, 4)
@@ -288,19 +290,45 @@ func TestForwarder_StartStatusesStatsAndAbort(t *testing.T) {
 			{Status: proxy.ProxyStatus_EOF},
 		},
 	}
+	// Keep the request side open after sending its payload. An upload EOF
+	// would cancel the forwarding group before the server's reply is handled.
+	requestReader, requestWriter := io.Pipe()
+	defer func() { _ = requestWriter.Close() }()
+	request := io.MultiReader(strings.NewReader("req-bytes"), requestReader)
+
 	var out bytes.Buffer
-	f := NewForwarder(ctx, cancel, stream, &out, strings.NewReader("req-bytes"))
+	f := NewForwarder(ctx, cancel, stream, &out, request)
 	localAddr := make(chan string, 1)
 	startDone := make(chan error, 1)
 	go func() { startDone <- f.Start("example.com:80", localAddr) }()
-	if got := <-localAddr; got != "127.0.0.1:9000" {
-		t.Fatalf("localAddr = %q", got)
+
+	select {
+	case got := <-localAddr:
+		if got != "127.0.0.1:9000" {
+			t.Fatalf("localAddr = %q", got)
+		}
+	case err := <-startDone:
+		t.Fatalf("Start() returned before acknowledgment: %v", err)
+	case <-deadline.Done():
+		t.Fatalf("waiting for acknowledgment: %v", deadline.Err())
 	}
-	<-sentCh // handshake
-	<-sentCh // req-bytes payload
+	for _, stage := range []string{"handshake", "request payload"} {
+		select {
+		case <-sentCh:
+		case err := <-startDone:
+			t.Fatalf("Start() returned before sending %s: %v", stage, err)
+		case <-deadline.Done():
+			t.Fatalf("waiting for %s: %v", stage, deadline.Err())
+		}
+	}
 	close(waitEOF)
-	if err := <-startDone; err != nil {
-		t.Fatalf("Start() error = %v", err)
+	select {
+	case err := <-startDone:
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+	case <-deadline.Done():
+		t.Fatalf("Start() did not return: %v", deadline.Err())
 	}
 	if out.String() != "reply-bytes" {
 		t.Fatalf("out = %q, want reply-bytes", out.String())

@@ -437,31 +437,55 @@ func TestBufferPoolAdaptsToSetBufferSize(t *testing.T) {
 	}
 }
 
-func TestCopyWithContextUpdatesGlobalStatsIncrementally(t *testing.T) {
-	pr, pw := io.Pipe()
-	defer func() { _ = pw.Close() }()
+type eofGateReader struct {
+	started chan struct{}
+	release chan struct{}
+}
 
-	dst := &signalWriter{wrote: make(chan struct{})}
+func (r *eofGateReader) Read([]byte) (int, error) {
+	close(r.started)
+	<-r.release
+	return 0, io.EOF
+}
+
+func TestCopyWithContextUpdatesGlobalStatsIncrementally(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	gate := &eofGateReader{started: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(gate.release) })
+	defer release()
+
+	const chunk = "live-incremental-bytes"
+	src := io.MultiReader(strings.NewReader(chunk), gate)
 	beforeTx, _ := GlobalStats.Total()
 
 	done := make(chan error, 1)
 	go func() {
-		done <- CopyWithContext(context.Background(), nil, dst, pr, DirectionOut)
+		done <- CopyWithContext(ctx, release, io.Discard, src, DirectionOut)
 	}()
 
-	chunk := []byte("live-incremental-bytes")
-	if _, err := pw.Write(chunk); err != nil {
-		t.Fatal(err)
+	// The next read starts only after the previous write and its stats
+	// update have both completed. Keep EOF blocked while checking the delta.
+	select {
+	case <-gate.started:
+	case err := <-done:
+		t.Fatalf("copy returned before the next read: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("waiting for the next read: %v", ctx.Err())
 	}
-	<-dst.wrote
-	// Stream is still open; stats must already reflect the written chunk.
 	midTx, _ := GlobalStats.Total()
 	if midTx-beforeTx < uint64(len(chunk)) {
 		t.Fatalf("incremental tx delta = %d, want >= %d while stream open", midTx-beforeTx, len(chunk))
 	}
 
-	_ = pw.Close()
-	if err := <-done; err != nil {
-		t.Fatalf("CopyWithContext() error = %v", err)
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("CopyWithContext() error = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("copy did not return after EOF: %v", ctx.Err())
 	}
 }
