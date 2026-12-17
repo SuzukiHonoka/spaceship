@@ -114,8 +114,14 @@ func NewNamed(tag string) (*Client, error) {
 // server fails here, before the caller starts a request. New itself stays
 // lazy so the legacy proxy checkout does not wait on the hot path.
 func EnsureReady(c *Client) error {
+	return EnsureReadyContext(context.Background(), c)
+}
+
+// EnsureReadyContext is EnsureReady bounded by ctx as well as the ready-wait
+// timeout.
+func EnsureReadyContext(ctx context.Context, c *Client) error {
 	if c != nil && c.quic != nil {
-		return ensureQUICReady(c.quic)
+		return ensureQUICReadyContext(ctx, c.quic)
 	}
 	if c == nil || c.wrapper == nil {
 		return fmt.Errorf("nil client")
@@ -123,7 +129,7 @@ func EnsureReady(c *Client) error {
 	if c.wrapper.getState() == connectivity.Ready {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), defaultReadyWaitTimeout)
+	ctx, cancel := context.WithTimeout(ctx, defaultReadyWaitTimeout)
 	defer cancel()
 	return waitForWrapperReady(ctx, c.wrapper)
 }
@@ -158,6 +164,16 @@ func Probe(tag string) error {
 	}
 	defer func() { _ = client.Close() }()
 	return EnsureReady(client)
+}
+
+// ProbeContext is Probe that stops waiting once ctx is done.
+func ProbeContext(ctx context.Context, tag string) error {
+	client, err := NewNamed(tag)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = client.Close() }()
+	return EnsureReadyContext(ctx, client)
 }
 
 // InitOutbounds replaces every named pool. On failure the previous registry

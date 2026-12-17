@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/api"
@@ -257,8 +258,10 @@ func serveWithOptions(ctx context.Context, ln net.Listener, opts Options) error 
 	hubCtx, stopHub := context.WithCancel(ctx)
 	defer stopHub()
 	events := newEventHub(hubCtx)
+	fresh := newFreshConns()
 	srv := &http.Server{
 		Handler:           newHandler(opts, events),
+		ConnState:         fresh.note,
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      writeTimeout,
@@ -269,7 +272,9 @@ func serveWithOptions(ctx context.Context, ln net.Listener, opts Options) error 
 	}
 
 	// Stop the server when the context is canceled.
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		// Preserve request-scoped values while deliberately detaching from the
 		// canceled parent so Shutdown has its own bounded cleanup window.
@@ -284,7 +289,18 @@ func serveWithOptions(ctx context.Context, ln net.Listener, opts Options) error 
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		_ = srv.Close()
 	}
+	// End open streams first: Shutdown waits for active handlers, and a
+	// stream ends on the hub context or its own client disconnect.
 	stopHub()
+	events.close()
+	if ctx.Err() != nil {
+		// Serve returns as soon as Shutdown closes the listener, while
+		// keep-alive connections may still dispatch requests. A
+		// connection that never sent a request stays StateNew, which
+		// Shutdown leaves alone for five seconds, so close those.
+		fresh.closeAll()
+		<-shutdownDone
+	}
 	events.wait()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("management server error: %w", err)
@@ -387,4 +403,33 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
+}
+
+// freshConns tracks accepted connections that have not started a request.
+type freshConns struct {
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+}
+
+func newFreshConns() *freshConns {
+	return &freshConns{conns: make(map[net.Conn]struct{})}
+}
+
+func (f *freshConns) note(c net.Conn, st http.ConnState) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if st == http.StateNew {
+		f.conns[c] = struct{}{}
+		return
+	}
+	delete(f.conns, c)
+}
+
+func (f *freshConns) closeAll() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for c := range f.conns {
+		_ = c.Close()
+		delete(f.conns, c)
+	}
 }

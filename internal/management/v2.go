@@ -200,14 +200,27 @@ func (s *server) handleProbeOutbounds(w http.ResponseWriter, r *http.Request) {
 type eventHub struct {
 	ctx   context.Context
 	slots chan struct{}
-	wg    sync.WaitGroup
+
+	// mu orders acquire against close: once closed is set, no acquire adds
+	// to wg, so a request still being dispatched while the server stops
+	// cannot race wg.Add with wait's wg.Wait.
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
 }
 
 func newEventHub(ctx context.Context) *eventHub {
 	return &eventHub{ctx: ctx, slots: make(chan struct{}, maxEventStreams)}
 }
 
+// acquire reserves a stream slot. It fails when every slot is taken or the
+// hub is closed.
 func (h *eventHub) acquire() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
 	select {
 	case h.slots <- struct{}{}:
 		h.wg.Add(1)
@@ -222,7 +235,18 @@ func (h *eventHub) release() {
 	h.wg.Done()
 }
 
-func (h *eventHub) wait() { h.wg.Wait() }
+// close refuses new streams. Streams already acquired still release.
+func (h *eventHub) close() {
+	h.mu.Lock()
+	h.closed = true
+	h.mu.Unlock()
+}
+
+// wait closes the hub and waits for every acquired stream to release.
+func (h *eventHub) wait() {
+	h.close()
+	h.wg.Wait()
+}
 
 // StatsEvent is the payload of the "stats" event.
 type StatsEvent struct {
@@ -270,7 +294,7 @@ func statsEvent() StatsEvent {
 func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	if !s.events.acquire() {
-		writeError(w, http.StatusServiceUnavailable, "too many event streams")
+		writeError(w, http.StatusServiceUnavailable, "too many event streams, or the server is stopping")
 		return
 	}
 	defer s.events.release()

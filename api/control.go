@@ -123,7 +123,7 @@ const maxProbeConcurrency = 4
 
 // ProbeOutbounds dials every live pool until it is ready, at most four at a
 // time, and reports the time each took. A ready pool answers at once. ctx
-// stops probes that have not started yet.
+// stops probes that have not started yet and ends those already waiting.
 func (l *Launcher) ProbeOutbounds(ctx context.Context) []OutboundProbe {
 	tags := rpcClient.PoolTags()
 	out := make([]OutboundProbe, len(tags))
@@ -142,7 +142,7 @@ func (l *Launcher) ProbeOutbounds(ctx context.Context) []OutboundProbe {
 			defer wg.Done()
 			defer func() { <-sem }()
 			start := time.Now()
-			err := rpcClient.Probe(tag)
+			err := rpcClient.ProbeContext(ctx, tag)
 			out[i].LatencyMs = float64(time.Since(start).Microseconds()) / 1000
 			if err != nil {
 				out[i].Error = err.Error()

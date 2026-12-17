@@ -59,8 +59,8 @@ func openQUICPool(spec OutboundSpec, getID func() string) (*quictransport.Pool, 
 	})
 }
 
-func ensureQUICReady(p *quictransport.Pool) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultReadyWaitTimeout)
+func ensureQUICReadyContext(ctx context.Context, p *quictransport.Pool) error {
+	ctx, cancel := context.WithTimeout(ctx, defaultReadyWaitTimeout)
 	defer cancel()
 	return p.Ready(ctx)
 }
