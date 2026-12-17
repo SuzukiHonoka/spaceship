@@ -346,6 +346,79 @@ func runKernelTUNIntegrationHelper(t *testing.T) {
 		assertKernelTarget(t, targetDialer.targets, "udp", "198.51.100.20:123")
 	})
 
+	t.Run("flow tracker records and kills TUN TCP and UDP flows", func(t *testing.T) {
+		tracker := transport.NewTracker(64, 64)
+		previous := transport.SetTracker(tracker)
+		defer transport.SetTracker(previous)
+		findFlow := func(network string, closed bool, match func(transport.FlowRecord) bool) transport.FlowRecord {
+			t.Helper()
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				snap := tracker.Snapshot(transport.FlowFilter{Inbound: transport.InboundTUN, Network: network})
+				list := snap.Active
+				if closed {
+					list = snap.Closed
+				}
+				for _, r := range list {
+					if match(r) {
+						return r
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("no %s flow (closed=%v) in %+v", network, closed, snap)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+
+		conn, err := net.DialTimeout("tcp4", "198.51.100.22:443", 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(conn, make([]byte, 4)); err != nil {
+			t.Fatal(err)
+		}
+		assertKernelTarget(t, targetDialer.targets, "tcp", "198.51.100.22:443")
+		tcpFlow := findFlow("tcp", false, func(r transport.FlowRecord) bool { return r.Target == "198.51.100.22:443" })
+		if tcpFlow.Egress == "" || tcpFlow.PoolConnID == nil || !strings.HasPrefix(tcpFlow.Source, "10.23.0.1:") {
+			t.Fatalf("TUN TCP flow = %+v", tcpFlow)
+		}
+		if !tracker.Kill(tcpFlow.ID) {
+			t.Fatal("kill did not find the TUN TCP flow")
+		}
+		if _, err := conn.Read(make([]byte, 1)); err == nil {
+			t.Fatal("TUN TCP connection open after kill")
+		}
+		_ = conn.Close()
+		closedTCP := findFlow("tcp", true, func(r transport.FlowRecord) bool { return r.ID == tcpFlow.ID })
+		if closedTCP.TxBytes != 4 || closedTCP.RxBytes != 4 {
+			t.Fatalf("closed TUN TCP flow = %+v", closedTCP)
+		}
+
+		udp, err := net.DialTimeout("udp4", "198.51.100.22:124", 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = udp.Close() }()
+		_ = udp.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := udp.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := udp.Read(make([]byte, 16)); err != nil {
+			t.Fatal(err)
+		}
+		assertKernelTarget(t, targetDialer.targets, "udp", "198.51.100.22:124")
+		udpFlow := findFlow("udp", false, func(r transport.FlowRecord) bool { return r.TxBytes >= 4 && r.RxBytes >= 4 })
+		if !tracker.Kill(udpFlow.ID) {
+			t.Fatal("kill did not find the TUN UDP flow")
+		}
+		findFlow("udp", true, func(r transport.FlowRecord) bool { return r.ID == udpFlow.ID })
+	})
+
 	// A connected socket accepts a reply only from the address it sent to.
 	// The tunnel receives the domain, and the reply must carry the FakeIP.
 	t.Run("IPv4 FakeIP UDP replies from the virtual address", func(t *testing.T) {
@@ -677,9 +750,17 @@ func (d *kernelTargetDialer) DialContext(
 			return
 		}
 		_, _ = targetConn.Write(bytes.ToUpper(payload))
+		if strings.HasPrefix(address, kernelHoldTarget+":") {
+			// Stay open until the peer closes, so a test can end the flow.
+			_, _ = io.Copy(io.Discard, targetConn)
+		}
 	}()
 	return clientConn, nil
 }
+
+// kernelHoldTarget is a target host whose connections stay open after the
+// echo instead of closing.
+const kernelHoldTarget = "198.51.100.22"
 
 var _ proxy.ContextDialer = (*kernelTargetDialer)(nil)
 

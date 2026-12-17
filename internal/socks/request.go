@@ -117,17 +117,46 @@ func (s *Server) handleRequest(req *Request, conn ConnWriter) error {
 	// Switch on the command
 	switch req.Command {
 	case ConnectCommand:
-		return s.handleConnect(s.ctx, conn, req)
+		ctx, flow := s.startFlow(conn, req, "tcp")
+		defer flow.Finish()
+		return s.handleConnect(ctx, conn, req)
 	case BindCommand:
 		return s.handleBind(s.ctx, conn, req)
 	case AssociateCommand:
-		return s.handleAssociate(s.ctx, conn, req)
+		ctx, flow := s.startFlow(conn, req, "udp")
+		defer flow.Finish()
+		return s.handleAssociate(ctx, conn, req)
 	default:
 		if err := sendReply(conn, commandNotSupported, nil); err != nil {
 			return fmt.Errorf("failed to send reply: %v", err)
 		}
 		return fmt.Errorf("unsupported command: %v", req.Command)
 	}
+}
+
+// startFlow registers the request with the flow tracker, if one is on. Kill
+// closes the client connection, which ends the session and, for UDP
+// ASSOCIATE, the relay.
+func (s *Server) startFlow(conn ConnWriter, req *Request, network string) (context.Context, *transport.Flow) {
+	if transport.CurrentTracker() == nil {
+		return s.ctx, nil
+	}
+	// An association relays to any number of peers.
+	target := "*"
+	if network == "tcp" && req.DestAddr != nil {
+		target = req.DestAddr.Address()
+	}
+	source := ""
+	if addr := conn.RemoteAddr(); addr != nil {
+		source = addr.String()
+	}
+	closer, _ := conn.(io.Closer)
+	return transport.StartFlow(s.ctx, transport.FlowMeta{
+		Inbound: transport.InboundSOCKS5,
+		Network: network,
+		Source:  source,
+		Target:  target,
+	}, closer)
 }
 
 // handleConnect is used to handle a connect command
@@ -157,6 +186,7 @@ func (s *Server) handleConnect(ctx context.Context, conn ConnWriter, req *Reques
 		return nil
 	}
 	defer utils.Close(route)
+	router.NoteFlowRoute(transport.FlowFromContext(ctx), host, "", route.String())
 
 	log.Printf("socks: %s:%d -> %s", host, req.DestAddr.Port, route)
 
@@ -239,15 +269,19 @@ func (s *Server) handleConnectIP(ctx context.Context, conn ConnWriter, req *Requ
 		return fmt.Errorf("failed to send reply: %w", err)
 	}
 
-	name, src := sniff.Peek(req.bufConn, sniff.Timeout)
+	flow := transport.FlowFromContext(ctx)
+	name, proto, src := sniff.PeekProto(req.bufConn, sniff.Timeout, flow != nil)
+	flow.SetSniffed(name, proto)
 	egress, err := router.MatchEgress(dialHost, name)
 	if err != nil || egress == router.EgressBlock {
 		if err == nil {
 			err = transport.ErrBlocked
 		}
+		router.NoteFlowRoute(flow, dialHost, name, string(router.EgressBlock))
 		log.Printf("socks: no route for %s: %v", dialHost, err)
 		return nil
 	}
+	router.NoteFlowRoute(flow, dialHost, name, egress.TransportName())
 	host := router.HostForEgress(egress, dialHost, name)
 	if name != "" && host != dialHost {
 		log.Printf("socks: %s:%d name %q dial %s -> %s", dialHost, port, name, host, egress.TransportName()) // #nosec G706 -- name is a validated hostname, %q quotes it
@@ -307,6 +341,9 @@ func (s *Server) handleAssociate(ctx context.Context, conn ConnWriter, req *Requ
 	}
 
 	relay, err := NewUDPRelay(clientIP, localIP)
+	if err == nil {
+		relay.flow = transport.FlowFromContext(ctx)
+	}
 	if err != nil {
 		reply := uint8(serverFailure)
 		if errors.Is(err, ErrUDPDisabled) {

@@ -39,6 +39,7 @@ func (h *BlackHole) Proxy(ctx context.Context, _ string, localAddr chan<- string
 	// A heap-allocated buffer owned exclusively by the goroutine is safe to
 	// abandon without a data race; the pool would hand it to another caller.
 	buf := make([]byte, transport.GetBufferSize())
+	flow := transport.FlowFromContext(ctx)
 
 	type readResult struct {
 		n   int
@@ -55,6 +56,7 @@ func (h *BlackHole) Proxy(ctx context.Context, _ string, localAddr chan<- string
 			n, err := src.Read(buf)
 			if n > 0 {
 				transport.GlobalStats.AddRx(uint64(n))
+				flow.AddRx(uint64(n))
 			}
 			if err != nil {
 				resultCh <- readResult{n, err}

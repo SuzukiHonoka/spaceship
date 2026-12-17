@@ -44,6 +44,10 @@ type Launcher struct {
 	dnsSplit *dns.SplitExchanger
 	// fakeHosts are tunnel endpoints that must not receive a virtual address.
 	fakeHosts []string
+	// listenSplit is the listen_dns resolver; FlushDNS clears its cache too.
+	listenSplit *dns.SplitExchanger
+	// fakePool is the config-time TUN's FakeIP pool, nil without FakeIP.
+	fakePool *dns.Pool
 
 	forceExitTimeout time.Duration
 	forceExitMu      sync.Mutex
@@ -267,6 +271,7 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 	// while this launch already owns one, including if that open fails later.
 	l.tunMu.Lock()
 	l.fakeHosts = fakeIPServerHosts(cfg)
+	l.listenSplit = listenSplit
 	l.tunMu.Unlock()
 	l.beginRun(ctx, cfg.BlockIPv6DNS, cfg.TUN != nil, tunSplit)
 	defer l.clearRunState()
@@ -282,9 +287,13 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		if err != nil {
 			return fmt.Errorf("create tun: %w", err)
 		}
-		if err := installFakeIP(tunService, tunConfig, tunSplit, tunSplit != nil, fakeIPServerHosts(cfg)); err != nil {
+		pool, err := installFakeIP(tunService, tunConfig, tunSplit, tunSplit != nil, fakeIPServerHosts(cfg))
+		if err != nil {
 			return fmt.Errorf("configure fake-ip: %w", err)
 		}
+		l.tunMu.Lock()
+		l.fakePool = pool
+		l.tunMu.Unlock()
 		defer utils.Close(tunService)
 
 		errGroup.Go(func() error {

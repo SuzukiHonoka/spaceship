@@ -454,6 +454,8 @@ type udpPacket struct {
 
 // UDPRelay relays UDP packets between a SOCKS5 client and arbitrary targets.
 type UDPRelay struct {
+	// flow is the tracked association; nil when untracked. Set before Run.
+	flow      *transport.Flow
 	ctx       context.Context
 	cancel    context.CancelFunc
 	relay     net.PacketConn  // client-facing UDP socket
@@ -677,6 +679,7 @@ func (r *UDPRelay) handlePacket(job udpPacket) {
 	entry.lastSeen.Store(time.Now().UnixNano())
 	if nw > 0 {
 		transport.GlobalStats.AddTx(uint64(nw)) // #nosec G115 -- net.PacketConn guarantees non-negative n
+		r.flow.AddTx(uint64(nw))                // #nosec G115 -- as above
 	}
 }
 
@@ -941,6 +944,7 @@ func (r *UDPRelay) reverseRelay(entry *natEntry, key string, clientAddr net.Addr
 		}
 		if nw > 0 {
 			transport.GlobalStats.AddRx(uint64(nw)) // #nosec G115 -- net.PacketConn guarantees non-negative n
+			r.flow.AddRx(uint64(nw))                // #nosec G115 -- as above
 		}
 	}
 }

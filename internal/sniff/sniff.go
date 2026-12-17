@@ -138,6 +138,79 @@ func Peek(r io.Reader, timeout time.Duration) (host string, replay io.Reader) {
 	return host, transport.PrependOwned(r, buf)
 }
 
+// Protocols PeekProto reports.
+const (
+	ProtoTLS  = "tls"
+	ProtoHTTP = "http"
+)
+
+// PeekProto is Peek that also reports the protocol of the opening flight:
+// ProtoTLS for a TLS handshake record, ProtoHTTP for an HTTP/1 request line,
+// and empty otherwise. With wantProto false it skips that classification and
+// proto is empty, so a caller that does not record it pays nothing extra.
+func PeekProto(r io.Reader, timeout time.Duration, wantProto bool) (host, proto string, replay io.Reader) {
+	if r == nil {
+		return "", "", nil
+	}
+	if timeout > 0 {
+		if d, ok := r.(deadliner); ok {
+			_ = d.SetReadDeadline(time.Now().Add(timeout))
+			defer func() { _ = d.SetReadDeadline(time.Time{}) }()
+		}
+	}
+
+	bp := peekBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	for len(buf) < maxSniff && wantMore(buf) {
+		if len(buf) == cap(buf) {
+			nextCap := min(cap(buf)*2, maxSniff)
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			if bp != nil {
+				*bp = (*bp)[:0]
+				peekBufPool.Put(bp)
+				bp = nil
+			}
+			buf = grown
+		}
+		limit := min(cap(buf), maxSniff)
+		n, err := r.Read(buf[len(buf):limit])
+		if n > 0 {
+			buf = buf[:len(buf)+n]
+		}
+		if err != nil {
+			break
+		}
+	}
+	if len(buf) == 0 {
+		if bp != nil {
+			*bp = (*bp)[:0]
+			peekBufPool.Put(bp)
+		}
+		return "", "", r
+	}
+	host = extract(buf)
+	if wantProto {
+		proto = flightProto(buf)
+	}
+	if bp != nil {
+		return host, proto, transport.PrependPooled(r, buf, &peekBufPool, bp)
+	}
+	return host, proto, transport.PrependOwned(r, buf)
+}
+
+func flightProto(buf []byte) string {
+	switch {
+	case len(buf) == 0:
+		return ""
+	case buf[0] == tlsHandshake:
+		return ProtoTLS
+	case methodPrefix(buf):
+		return ProtoHTTP
+	}
+	return ""
+}
+
 type deadliner interface {
 	SetReadDeadline(time.Time) error
 }

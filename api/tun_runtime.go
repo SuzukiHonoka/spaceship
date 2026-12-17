@@ -16,6 +16,7 @@ import (
 // stays inside launchClient and is recorded with tunEmbedded instead.
 type tunSession struct {
 	service *tun.Service
+	pool    *dns.Pool
 	done    chan struct{}
 }
 
@@ -37,6 +38,8 @@ func (l *Launcher) clearRunState() {
 	l.tunEmbedded = false
 	l.dnsSplit = nil
 	l.fakeHosts = nil
+	l.listenSplit = nil
+	l.fakePool = nil
 	l.tunMu.Unlock()
 }
 
@@ -87,7 +90,8 @@ func (l *Launcher) ServeTUN(raw *client.TUN) error {
 	l.tunMu.Lock()
 	hosts := append([]string(nil), l.fakeHosts...)
 	l.tunMu.Unlock()
-	if err := installFakeIP(service, cfg, split, split != nil, hosts); err != nil {
+	pool, err := installFakeIP(service, cfg, split, split != nil, hosts)
+	if err != nil {
 		_ = service.Close()
 		return err
 	}
@@ -101,7 +105,7 @@ func (l *Launcher) ServeTUN(raw *client.TUN) error {
 		}
 		return errors.New("tun: already running")
 	}
-	session := &tunSession{service: service, done: make(chan struct{})}
+	session := &tunSession{service: service, pool: pool, done: make(chan struct{})}
 	l.tunSess = session
 	l.tunMu.Unlock()
 

@@ -68,6 +68,8 @@ type Forwarder struct {
 
 	// Statistic for TX and RX
 	Statistic *Statistic
+	// flow is the tracked session these bytes belong to; nil when untracked.
+	flow *transport.Flow
 }
 
 func NewForwarder(ctx context.Context, cancel context.CancelFunc, s proxy.Proxy_ProxyClient, w io.Writer, r io.Reader) *Forwarder {
@@ -82,6 +84,7 @@ func NewForwarder(ctx context.Context, cancel context.CancelFunc, s proxy.Proxy_
 		reader:    r,
 		localAddr: make(chan string, 1),
 		Statistic: new(Statistic),
+		flow:      transport.FlowFromContext(ctx),
 	}
 }
 
@@ -357,6 +360,7 @@ func (f *Forwarder) addTx(n int) {
 	tx := uint64(n)
 	f.Statistic.AddTx(tx)
 	transport.GlobalStats.AddTx(tx)
+	f.flow.AddTx(tx)
 }
 
 func (f *Forwarder) addRx(n int) {
@@ -366,4 +370,5 @@ func (f *Forwarder) addRx(n int) {
 	rx := uint64(n)
 	f.Statistic.AddRx(rx)
 	transport.GlobalStats.AddRx(rx)
+	f.flow.AddRx(rx)
 }

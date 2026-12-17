@@ -157,6 +157,53 @@ func RefreshRuleSets(ctx context.Context) error {
 	return joined
 }
 
+// ErrRuleSetsChanged reports that the catalog was replaced while a reload was
+// reading, so the reload result was discarded.
+var ErrRuleSetsChanged = errors.New("rule sets changed during reload")
+
+// ReloadRuleSets re-reads every rule set now, local files and downloads
+// alike, regardless of update_interval, and swaps the whole catalog at once.
+// Any failure keeps the previous catalog and routes. It returns the number of
+// sets reloaded.
+func ReloadRuleSets(ctx context.Context) (int, error) {
+	cur := catalog.Load()
+	if cur == nil || len(cur.sets) == 0 {
+		return 0, nil
+	}
+	next := make(map[string]*compiledRuleSet, len(cur.sets))
+	now := time.Now()
+	for name, set := range cur.sets {
+		if set == nil {
+			continue
+		}
+		loaded, err := loadRuleSet(ctx, set.spec)
+		if err != nil {
+			return 0, fmt.Errorf("rule set %q: %w", name, err)
+		}
+		if loaded.pending {
+			return 0, fmt.Errorf("rule set %q: download outbound is not ready", name)
+		}
+		loaded.fetched = now
+		next[name] = loaded
+	}
+	routesMu.Lock()
+	defer routesMu.Unlock()
+	if catalog.Load() != cur {
+		return 0, ErrRuleSetsChanged
+	}
+	catalog.Store(&ruleCatalog{sets: next})
+	if routeProgram == nil {
+		return len(next), nil
+	}
+	prepared, err := prepareRoutes(routeProgram)
+	if err != nil {
+		catalog.Store(cur)
+		return 0, err
+	}
+	publishLocked(prepared)
+	return len(next), nil
+}
+
 // RunRuleSetRefresh reloads remote rule sets until ctx is canceled.
 func RunRuleSetRefresh(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)

@@ -207,7 +207,7 @@ func (a *admittedProxy) Proxy(ctx context.Context, addr string, localAddr chan<-
 	defer close(localAddr)
 	stop := context.AfterFunc(ctx, a.cancel)
 	defer stop()
-	return a.client.proxyStream(a.ctx, a.cancel, a.stream, addr, localAddr, w, r)
+	return a.client.proxyStream(a.ctx, a.cancel, a.stream, addr, localAddr, w, r, transport.FlowFromContext(ctx))
 }
 
 func (a *admittedProxy) Close() error {

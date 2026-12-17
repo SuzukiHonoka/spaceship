@@ -454,10 +454,19 @@ func TestCopyWithContextUpdatesGlobalStatsIncrementally(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-dst.wrote
-	// Stream is still open; stats must already reflect the written chunk.
-	midTx, _ := GlobalStats.Total()
-	if midTx-beforeTx < uint64(len(chunk)) {
-		t.Fatalf("incremental tx delta = %d, want >= %d while stream open", midTx-beforeTx, len(chunk))
+	// Stream is still open; stats must reflect the written chunk. The count
+	// lands just after the destination's Write returns, so wait briefly
+	// rather than racing it.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		midTx, _ := GlobalStats.Total()
+		if midTx-beforeTx >= uint64(len(chunk)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("incremental tx delta = %d, want >= %d while stream open", midTx-beforeTx, len(chunk))
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	_ = pw.Close()

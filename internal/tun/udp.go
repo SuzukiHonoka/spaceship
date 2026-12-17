@@ -457,25 +457,41 @@ func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.Transpo
 		defer utils.Close(route)
 	}
 
+	// Kill cancels flowCtx; the AfterFunc below closes both sockets.
+	flowCtx, flow := session.ctx, (*transport.Flow)(nil)
+	if transport.CurrentTracker() != nil {
+		flowCtx, flow = transport.StartFlow(session.ctx, transport.FlowMeta{
+			Inbound: transport.InboundTUN,
+			Network: "udp",
+			Source:  endpointString(id.RemoteAddress, id.RemotePort),
+			Target:  destination.String(),
+		}, nil)
+	}
+	defer flow.Finish()
+
 	network := "udp4"
 	if destination.Addr().Is6() {
 		network = "udp6"
 	}
 	dialTarget := destination.String()
 	if domain, ok := s.lookupFakeIP(destination.Addr()); ok {
-		host, herr := s.fakeDialHost(session.ctx, route, destination.Addr(), domain)
+		flow.SetSniffed(domain, "fakeip")
+		router.NoteFlowRoute(flow, domain, "", route.String())
+		host, herr := s.fakeDialHost(flowCtx, route, destination.Addr(), domain)
 		if herr != nil {
 			return herr
 		}
 		dialTarget = net.JoinHostPort(host, strconv.Itoa(int(destination.Port())))
+	} else {
+		router.NoteFlowRoute(flow, destination.Addr().String(), "", route.String())
 	}
-	packet, target, err := dialUDPPacket(session.ctx, route, network, dialTarget)
+	packet, target, err := dialUDPPacket(flowCtx, route, network, dialTarget)
 	if err != nil {
 		return fmt.Errorf("route %s: %w", destination, err)
 	}
 	defer utils.Close(packet)
 
-	sessionCtx, cancel := context.WithCancel(session.ctx)
+	sessionCtx, cancel := context.WithCancel(flowCtx)
 	defer cancel()
 	stopClose := context.AfterFunc(sessionCtx, func() {
 		_ = tun.conn.Close()
@@ -490,6 +506,7 @@ func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.Transpo
 			n, writeErr := packet.WriteTo(payload, target)
 			if n > 0 {
 				transport.GlobalStats.AddTx(uint64(n))
+				flow.AddTx(uint64(n))
 			}
 			if writeErr != nil {
 				return writeErr
@@ -504,6 +521,7 @@ func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.Transpo
 		errc <- s.pumpUDP(sessionCtx, session, routePacketReader(packet), func(payload []byte) error {
 			if len(payload) > 0 {
 				transport.GlobalStats.AddRx(uint64(len(payload)))
+				flow.AddRx(uint64(len(payload)))
 			}
 			_ = tun.conn.SetWriteDeadline(time.Now().Add(s.udpIdleTimeout()))
 			n, writeErr := tun.conn.Write(payload)

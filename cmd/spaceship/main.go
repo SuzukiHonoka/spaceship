@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/api"
@@ -24,12 +26,35 @@ var (
 	showStats         = flag.Bool("s", false, "show stats")
 	showStatsInterval = flag.Duration("interval", 1*time.Second, "show stats interval in seconds")
 	managementAddr    = flag.String("mgmt", "", "management HTTP server address (loopback only, e.g. 127.0.0.1:19999); empty = disabled")
+	managementToken   = flag.String("mgmt-token-file", "", "file holding a bearer token required on state-changing management requests; overrides the "+managementTokenEnv+" environment variable")
 	stopTimeout       = flag.Duration("stop-timeout", api.DefaultForceExitTimeout,
 		"hard limit on shutdown after SIGTERM/SIGINT; on expiry the process dumps goroutines and exits. 0 disables")
 )
 
+// managementTokenEnv names the environment variable holding the management
+// bearer token. A file or the environment keeps the token out of the process
+// argument list.
+const managementTokenEnv = "SPACESHIP_MANAGEMENT_TOKEN"
+
 func init() {
 	flag.Parse()
+}
+
+// loadManagementToken reads the token from -mgmt-token-file or the
+// environment. Empty means no token.
+func loadManagementToken() (string, error) {
+	if *managementToken != "" {
+		raw, err := os.ReadFile(*managementToken)
+		if err != nil {
+			return "", fmt.Errorf("read management token: %w", err)
+		}
+		token := strings.TrimSpace(string(raw))
+		if token == "" {
+			return "", errors.New("management token file is empty")
+		}
+		return token, nil
+	}
+	return strings.TrimSpace(os.Getenv(managementTokenEnv)), nil
 }
 
 func main() {
@@ -73,10 +98,15 @@ func main() {
 
 	// Start management HTTP server if requested.
 	if *managementAddr != "" {
+		token, err := loadManagementToken()
+		if err != nil {
+			log.Fatalf("management: %v", err)
+		}
 		mgmtCtx, mgmtCancel := context.WithCancel(context.Background())
 		defer mgmtCancel()
+		opts := management.Options{Token: token, Controller: launcher}
 		go func() {
-			if err := management.Start(mgmtCtx, *managementAddr); err != nil {
+			if err := management.StartWithOptions(mgmtCtx, *managementAddr, opts); err != nil {
 				log.Printf("management server stopped: %v", err)
 			}
 		}()

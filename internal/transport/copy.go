@@ -213,6 +213,23 @@ func (w statsWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// flowStatsWriter is statsWriter that also counts into a tracked flow. A
+// separate type keeps the untracked writer as small as before.
+type flowStatsWriter struct {
+	w         io.Writer
+	direction Direction
+	flow      *Flow
+}
+
+func (w flowStatsWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	if n > 0 {
+		GlobalStats.Add(w.direction, int64(n))
+		w.flow.add(w.direction, int64(n))
+	}
+	return n, err
+}
+
 // kernelConn follows pass-through wrappers down to a stream socket the kernel
 // can move data between: a TCP connection, or a stream Unix-domain one.
 func kernelConn(v any) (net.Conn, bool) {
@@ -261,20 +278,37 @@ func copyStream(ctx context.Context, dst io.Writer, src io.Reader, direction Dir
 		}
 		dst = gate.w
 	}
+	// One lookup per copy, not per write. Nil when no flow is tracked. The
+	// liveFlows check is inlined here: FlowFromContext itself is not inlined,
+	// and an untracked copy should not pay a call.
+	var flow *Flow
+	if ctx != nil && liveFlows.Load() != 0 {
+		flow = FlowFromContext(ctx)
+	}
 	if p, ok := src.(*PrefixedConn); ok {
 		n, err := p.flushPrefix(dst)
 		GlobalStats.Add(direction, n)
+		flow.add(direction, n)
 		if err != nil {
 			return err
 		}
 		src = p.conn
 	}
-	if n, err, ok := spliceStreams(dst, src); ok {
+	if flow != nil {
+		// Counted chunk by chunk so a live flow shows progress.
+		if _, err, ok := spliceStreamsTracked(dst, src, direction, flow); ok {
+			return err
+		}
+	} else if n, err, ok := spliceStreams(dst, src); ok {
 		GlobalStats.Add(direction, n)
 		return err
 	}
 	buf := Buffer()
 	defer PutBuffer(buf)
+	if flow != nil {
+		_, err := io.CopyBuffer(flowStatsWriter{w: dst, direction: direction, flow: flow}, readerOnly{src}, *buf)
+		return err
+	}
 	_, err := io.CopyBuffer(statsWriter{w: dst, direction: direction}, readerOnly{src}, *buf)
 	return err
 }

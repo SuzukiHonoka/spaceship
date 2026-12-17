@@ -454,7 +454,7 @@ func TestProxyTCPErrorHandling(t *testing.T) {
 		defer func() { _ = conn.Close() }()
 		defer func() { _ = peer.Close() }()
 
-		if err := service.proxyTCP(conn, id); !errors.Is(err, wantErr) {
+		if err := service.proxyTCP(service.ctx, conn, id); !errors.Is(err, wantErr) {
 			t.Fatalf("proxyTCP() error = %v, want wrapping %v", err, wantErr)
 		}
 	})
@@ -481,7 +481,7 @@ func TestProxyTCPErrorHandling(t *testing.T) {
 			defer func() { _ = conn.Close() }()
 			defer func() { _ = peer.Close() }()
 
-			err := service.proxyTCP(conn, id)
+			err := service.proxyTCP(service.ctx, conn, id)
 			if tt.wantErr {
 				if !errors.Is(err, tt.proxyErr) {
 					t.Fatalf("proxyTCP() error = %v, want wrapping %v", err, tt.proxyErr)

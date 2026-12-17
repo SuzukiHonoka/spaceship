@@ -74,7 +74,18 @@ func (s *Service) handleTCPRequest(request *tcp.ForwarderRequest) {
 		return
 	}
 
-	if err := s.proxyTCP(conn, id); err != nil &&
+	ctx, flow := s.ctx, (*transport.Flow)(nil)
+	if transport.CurrentTracker() != nil {
+		ctx, flow = transport.StartFlow(s.ctx, transport.FlowMeta{
+			Inbound: transport.InboundTUN,
+			Network: "tcp",
+			Source:  endpointString(id.RemoteAddress, id.RemotePort),
+			Target:  destination.String(),
+		}, conn)
+	}
+	defer flow.Finish()
+
+	if err := s.proxyTCP(ctx, conn, id); err != nil &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, io.EOF) &&
 		!errors.Is(err, net.ErrClosed) {
@@ -82,7 +93,16 @@ func (s *Service) handleTCPRequest(request *tcp.ForwarderRequest) {
 	}
 }
 
-func (s *Service) proxyTCP(conn net.Conn, id stack.TransportEndpointID) error {
+// endpointString formats a gVisor endpoint for the flow tracker.
+func endpointString(address tcpip.Address, port uint16) string {
+	ap, err := endpointAddress(address, port)
+	if err != nil {
+		return ""
+	}
+	return ap.String()
+}
+
+func (s *Service) proxyTCP(ctx context.Context, conn net.Conn, id stack.TransportEndpointID) error {
 	destination, err := endpointAddress(id.LocalAddress, id.LocalPort)
 	if err != nil {
 		return err
@@ -103,8 +123,13 @@ func (s *Service) proxyTCP(conn net.Conn, id stack.TransportEndpointID) error {
 	s.hooksMu.RLock()
 	custom := s.customRoute
 	s.hooksMu.RUnlock()
+	flow := transport.FlowFromContext(ctx)
 	if name == "" && (custom || router.IPNeedsSniff(ip)) {
-		name, src = sniff.Peek(conn, sniff.Timeout)
+		var proto string
+		name, proto, src = sniff.PeekProto(conn, sniff.Timeout, flow != nil)
+		flow.SetSniffed(name, proto)
+	} else if fakeHit {
+		flow.SetSniffed(name, "fakeip")
 	}
 	var route transport.Transport
 	if fakeHit && !custom {
@@ -116,9 +141,14 @@ func (s *Service) proxyTCP(conn net.Conn, id stack.TransportEndpointID) error {
 		return fmt.Errorf("route %s: %w", destination, err)
 	}
 	defer utils.Close(route)
+	if fakeHit && !custom {
+		router.NoteFlowRoute(flow, fakeDomain, "", route.String())
+	} else {
+		router.NoteFlowRoute(flow, ip, name, route.String())
+	}
 	targetHost := router.DialHost(route, ip, name)
 	if fakeHit {
-		host, herr := s.fakeDialHost(s.ctx, route, destination.Addr(), fakeDomain)
+		host, herr := s.fakeDialHost(ctx, route, destination.Addr(), fakeDomain)
 		if herr != nil {
 			return herr
 		}
@@ -132,7 +162,7 @@ func (s *Service) proxyTCP(conn net.Conn, id stack.TransportEndpointID) error {
 	}
 
 	localAddr := make(chan string, 1)
-	if err := route.Proxy(s.ctx, target, localAddr, conn, src); err != nil &&
+	if err := route.Proxy(ctx, target, localAddr, conn, src); err != nil &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, io.EOF) {
 		return fmt.Errorf("proxy %s via %s: %w", destination, route, err)

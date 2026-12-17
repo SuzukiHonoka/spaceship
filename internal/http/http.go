@@ -193,13 +193,16 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	defer utils.Close(client)
 	stopShutdown := context.AfterFunc(s.ctx, func() { _ = client.Close() })
 	defer stopShutdown()
+	flowCtx, flow := s.startFlow(client, addr)
+	defer flow.Finish()
+	router.NoteFlowRoute(flow, host, "", route.String())
 
 	// actual proxy
 
 	pr, pw := io.Pipe()
 	defer utils.Close(pw)
 
-	errGroup, ctx := errgroup.WithContext(s.ctx)
+	errGroup, ctx := errgroup.WithContext(flowCtx)
 
 	proxyLocalAddr := make(chan string)
 	proxyDone := make(chan struct{})
@@ -314,6 +317,24 @@ func writeForwardRequest(w io.Writer, r *http.Request, host string) error {
 	return forward.Write(w)
 }
 
+// startFlow registers a hijacked connection with the flow tracker, if one is
+// on. Kill closes the client connection.
+func (s *Server) startFlow(client net.Conn, target string) (context.Context, *transport.Flow) {
+	if transport.CurrentTracker() == nil {
+		return s.ctx, nil
+	}
+	source := ""
+	if addr := client.RemoteAddr(); addr != nil {
+		source = addr.String()
+	}
+	return transport.StartFlow(s.ctx, transport.FlowMeta{
+		Inbound: transport.InboundHTTP,
+		Network: "tcp",
+		Source:  source,
+		Target:  target,
+	}, client)
+}
+
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	host, _, err := net.SplitHostPort(r.Host)
 	if err != nil {
@@ -382,9 +403,12 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		ServeProxyError(client, r.Host, fmt.Errorf("build remote addr: %w", err))
 		return
 	}
+	flowCtx, flow := s.startFlow(client, addr)
+	defer flow.Finish()
+	router.NoteFlowRoute(flow, host, "", route.String())
 
 	// actual proxy
-	errGroup, ctx := errgroup.WithContext(s.ctx)
+	errGroup, ctx := errgroup.WithContext(flowCtx)
 
 	var established atomic.Bool
 	proxyLocalAddr := make(chan string)
@@ -451,16 +475,22 @@ func (s *Server) handleConnectIP(w http.ResponseWriter, r *http.Request, host st
 		return
 	}
 
+	flowCtx, flow := s.startFlow(client, r.Host)
+	defer flow.Finish()
+
 	src := transport.WithPrefix(client, hijackedBytes(buffered))
-	name, src := sniff.Peek(src, sniff.Timeout)
+	name, proto, src := sniff.PeekProto(src, sniff.Timeout, flow != nil)
+	flow.SetSniffed(name, proto)
 	egress, err := router.MatchEgress(host, name)
 	if err != nil || egress == router.EgressBlock {
 		if err == nil {
 			err = transport.ErrBlocked
 		}
+		router.NoteFlowRoute(flow, host, name, string(router.EgressBlock))
 		log.Printf("http: CONNECT %q no route: %v", r.Host, err) // #nosec G706 -- %q escapes request-controlled log characters
 		return
 	}
+	router.NoteFlowRoute(flow, host, name, egress.TransportName())
 
 	_, addr, err := BuildRemoteAddr(r)
 	if err != nil {
@@ -484,7 +514,7 @@ func (s *Server) handleConnectIP(w http.ResponseWriter, r *http.Request, host st
 		log.Printf("http: CONNECT %q -> %s", r.Host, egress.TransportName()) // #nosec G706 -- %q escapes request-controlled log characters
 	}
 	localAddr := make(chan string, 1)
-	if err = router.DialEgress(s.ctx, admitted, egress, addr, localAddr, client, src); err != nil &&
+	if err = router.DialEgress(flowCtx, admitted, egress, addr, localAddr, client, src); err != nil &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, io.EOF) {
 		// The 200 already ended HTTP framing. Another status line would be

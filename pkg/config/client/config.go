@@ -58,6 +58,8 @@ type Client struct {
 	DefaultOutbound string `json:"default_outbound,omitempty"`
 	// RuleSets are named match lists referenced by route.rule_set.
 	RuleSets map[string]*RuleSet `json:"rule_sets,omitempty"`
+	// FlowTracker enables per-connection tracking for the management API.
+	FlowTracker *FlowTracker `json:"flow_tracker,omitempty"`
 }
 
 // Pool configures client gRPC connection health monitoring and graceful

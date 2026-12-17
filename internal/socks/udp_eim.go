@@ -255,6 +255,7 @@ func (r *UDPRelay) writeEIM(entry *eimSessionEntry, payload []byte, dst transpor
 	entry.lastSeen.Store(time.Now().UnixNano())
 	if len(payload) > 0 {
 		transport.GlobalStats.AddTx(uint64(len(payload)))
+		r.flow.AddTx(uint64(len(payload)))
 	}
 	return true
 }
@@ -390,6 +391,7 @@ func (r *UDPRelay) reverseEIMRelay(entry *eimSessionEntry, key string, clientAdd
 		}
 		if nw > 0 {
 			transport.GlobalStats.AddRx(uint64(nw))
+			r.flow.AddRx(uint64(nw))
 		}
 	}
 }

@@ -278,3 +278,82 @@ func TestApplyValidatesAndReloadsPoolPolicy(t *testing.T) {
 		t.Fatalf("reloaded pool policy = %+v, want zero defaults", got)
 	}
 }
+
+func TestFlowTrackerApplyAndRollback(t *testing.T) {
+	prev := transport.SetTracker(nil)
+	t.Cleanup(func() { transport.SetTracker(prev) })
+	socks.SetUDPSettings(socks.UDPSettings{})
+	defer socks.SetUDPSettings(socks.UDPSettings{})
+
+	cfg, err := NewFromString(`{"role":"client","log":"skip","uuid":"valid","flow_tracker":{"enabled":true,"max_active":100}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	installed := transport.CurrentTracker()
+	if installed == nil {
+		t.Fatal("flow_tracker.enabled did not install a tracker")
+	}
+	if snap := installed.Snapshot(transport.FlowFilter{}); snap.MaxActive != 100 || snap.RecentLimit != 512 {
+		t.Fatalf("tracker bounds = %d/%d", snap.MaxActive, snap.RecentLimit)
+	}
+	if cfg.FlowTracker.Recent != 512 {
+		t.Fatalf("normalized recent = %d", cfg.FlowTracker.Recent)
+	}
+
+	// A rejected config, including one whose own flow_tracker is invalid,
+	// leaves the running tracker in place.
+	for _, fields := range []string{
+		`"uuid":"valid","flow_tracker":{"enabled":true,"max_active":65537}`,
+		`"uuid":"valid","flow_tracker":{"enabled":true,"recent":-1}`,
+		`"uuid":"valid","flow_tracker":{"enabled":true,"recent":4097}`,
+		`"uuid":"","flow_tracker":{"enabled":false}`,
+		`"uuid":"valid","route":[{"egress":"proxy","rules":["cidr:not-a-cidr"]}]`,
+	} {
+		bad, err := NewFromString(`{"role":"client","log":"skip",` + fields + `}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bad.Apply(); err == nil {
+			t.Fatalf("invalid config accepted: %s", fields)
+		}
+		if transport.CurrentTracker() != installed {
+			t.Fatalf("rejected config changed the tracker: %s", fields)
+		}
+	}
+
+	// The same bounds keep the tracker and its history.
+	again, _ := NewFromString(`{"role":"client","log":"skip","uuid":"valid","flow_tracker":{"enabled":true,"max_active":100}}`)
+	if err := again.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if transport.CurrentTracker() != installed {
+		t.Fatal("unchanged flow_tracker replaced the tracker")
+	}
+
+	// Dropping the section turns tracking off.
+	plain, _ := NewFromString(`{"role":"client","log":"skip","uuid":"valid"}`)
+	if err := plain.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if transport.CurrentTracker() != nil {
+		t.Fatal("config without flow_tracker left tracking on")
+	}
+}
+
+func TestFlowTrackerRejectedForServer(t *testing.T) {
+	prev := transport.SetTracker(nil)
+	t.Cleanup(func() { transport.SetTracker(prev) })
+	cfg, err := NewFromString(`{"role":"server","log":"skip","listen":"127.0.0.1:0","users":[{"uuid":"u"}],"flow_tracker":{"enabled":true}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Client == nil || cfg.FlowTracker == nil {
+		t.Skip("server role does not decode client sections")
+	}
+	if err := cfg.Apply(); err == nil {
+		t.Fatal("flow_tracker accepted for the server role")
+	}
+}

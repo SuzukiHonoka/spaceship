@@ -325,6 +325,17 @@ func (s *Server) ServeConn(conn net.Conn) error {
 		return nil
 	}
 
+	ctx, flow := s.ctx, (*transport.Flow)(nil)
+	if transport.CurrentTracker() != nil {
+		ctx, flow = transport.StartFlow(s.ctx, transport.FlowMeta{
+			Inbound: transport.InboundRedirect,
+			Network: "tcp",
+			Source:  remoteString(rawConn),
+			Target:  dst.String(),
+		}, client)
+	}
+	defer flow.Finish()
+
 	host := dst.IP.String()
 	// Recover a name before choosing a route when it can still change the
 	// egress or the dial host. Direct and blackhole dial the original IP.
@@ -335,13 +346,16 @@ func (s *Server) ServeConn(conn net.Conn) error {
 	name := ""
 	src := io.Reader(client)
 	if router.IPNeedsSniff(host) {
-		name, src = sniff.Peek(client, sniff.Timeout)
+		var proto string
+		name, proto, src = sniff.PeekProto(client, sniff.Timeout, flow != nil)
+		flow.SetSniffed(name, proto)
 	}
 	route, err := s.lookupRoute(host, name)
 	if err != nil {
 		return fmt.Errorf("route %s: %w", host, err)
 	}
 	defer utils.Close(route)
+	router.NoteFlowRoute(flow, host, name, route.String())
 
 	targetHost := router.DialHost(route, host, name)
 	target := net.JoinHostPort(targetHost, strconv.Itoa(dst.Port))
@@ -357,12 +371,19 @@ func (s *Server) ServeConn(conn net.Conn) error {
 	// buffer lets every transport publish its single dial result without
 	// requiring an otherwise-useless waiter goroutine.
 	localAddr := make(chan string, 1)
-	if err := route.Proxy(s.ctx, target, localAddr, client, src); err != nil &&
+	if err := route.Proxy(ctx, target, localAddr, client, src); err != nil &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, io.EOF) {
 		return fmt.Errorf("proxy %s: %w", target, err)
 	}
 	return nil
+}
+
+func remoteString(conn net.Conn) string {
+	if addr := conn.RemoteAddr(); addr != nil {
+		return addr.String()
+	}
+	return ""
 }
 
 // lookupRoute applies domain rules to a recovered name and CIDR rules to the

@@ -10,12 +10,14 @@ import (
 	"github.com/SuzukiHonoka/spaceship/v2/pkg/config"
 )
 
-func installFakeIP(service *tun.Service, cfg tun.Config, inner dns.WireExchanger, split bool, hosts []string) error {
+// installFakeIP wires DNS hijack for service and returns the FakeIP pool it
+// installed, or nil when FakeIP is off.
+func installFakeIP(service *tun.Service, cfg tun.Config, inner dns.WireExchanger, split bool, hosts []string) (*dns.Pool, error) {
 	if service == nil || cfg.FakeIP == nil {
 		if inner != nil && service != nil {
 			service.SetExchanger(inner)
 		}
-		return nil
+		return nil, nil
 	}
 	pool, err := dns.NewPool(dns.PoolConfig{
 		Prefix4:    cfg.FakeIP.Prefix4,
@@ -24,7 +26,7 @@ func installFakeIP(service *tun.Service, cfg tun.Config, inner dns.WireExchanger
 		Reserved:   cfg.FakeIP.Reserved,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if inner == nil {
 		inner = dns.NewRPCExchanger()
@@ -37,7 +39,7 @@ func installFakeIP(service *tun.Service, cfg tun.Config, inner dns.WireExchanger
 	})
 	service.SetExchanger(ex)
 	service.SetFakeIP(pool)
-	return nil
+	return pool, nil
 }
 
 // fakeIPBypass keeps a name on the inner resolver. Block and blackhole names

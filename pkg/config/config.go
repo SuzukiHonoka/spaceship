@@ -289,6 +289,13 @@ func (c *MixedConfig) Apply() error {
 	if err != nil {
 		return err
 	}
+	if c.FlowTracker != nil && c.Role != RoleClient {
+		return errors.New("flow_tracker is only valid for the client role")
+	}
+	flowTracker, err := client.NormalizeFlowTracker(c.FlowTracker)
+	if err != nil {
+		return err
+	}
 
 	var normalizedDNSExchange *server.DNSExchange
 	if c.DNSExchange != nil {
@@ -700,6 +707,13 @@ func (c *MixedConfig) Apply() error {
 		transport.SetIdleTimeout(time.Duration(idleTimeoutSeconds) * time.Second)
 	} else {
 		transport.SetIdleTimeout(transport.DefaultIdleTimeout)
+	}
+
+	// Applied unconditionally so a reload that drops the section stops
+	// tracking, the same way udp settings are reset above.
+	transport.ConfigureTracker(flowTracker.Enabled, flowTracker.MaxActive, flowTracker.Recent)
+	if c.FlowTracker != nil {
+		c.FlowTracker = &flowTracker
 	}
 
 	c.Mux = effectiveMux

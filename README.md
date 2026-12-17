@@ -25,6 +25,10 @@ Usage of spaceship:
         config path (default "./config.json")
   -interval duration
         show stats interval in seconds (default 1s)
+  -mgmt string
+        management HTTP server address (loopback only, e.g. 127.0.0.1:19999); empty = disabled
+  -mgmt-token-file string
+        file holding a bearer token required on state-changing management requests; overrides the SPACESHIP_MANAGEMENT_TOKEN environment variable
   -s    show stats
   -v    show spaceship version
 ```
@@ -607,6 +611,59 @@ and `max_in_flight` defaults to 256.
   "cache_size": 4096
 }
 ```
+
+## Management API
+
+`-mgmt 127.0.0.1:19999` starts a JSON API on a loopback address. Every request
+must come from a loopback peer with a loopback or `localhost` `Host` header,
+which blocks DNS rebinding. `POST`, `PUT`, `PATCH`, and `DELETE` also refuse a
+browser request from another origin, identified by `Origin` or by
+`Sec-Fetch-Site`. If `SPACESHIP_MANAGEMENT_TOKEN` is set, or
+`-mgmt-token-file` names a file holding a token, those methods also need
+`Authorization: Bearer <token>`. Reads do not need the token. Without a
+token, existing `POST /api/routes/test` callers keep working.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/health` | Liveness |
+| `GET /api/stats` | Totals, speeds, pool summary, per-outbound `outbounds`, `mode`, `active_flows` |
+| `GET /api/connections` | Active and recently closed flows. Query: `state` (`active`, `closed`, `all`), `egress`, `host`, `inbound`, `network`, `limit` |
+| `DELETE /api/connections/{id}` | Cancel a flow and close its client connection |
+| `GET /api/mode`, `PUT /api/mode` | Read or set `{"mode":"rule"}` (`rule`, `global`, `direct`) |
+| `POST /api/routes/test` | Dry run: `{"target":"example.com"}` or `{"ip":"1.2.3.4","name":"example.com"}` |
+| `POST /api/routes/reload` | Re-read every rule set now and swap them in together; a failure keeps the old sets |
+| `POST /api/dns/flush` | Drop split-DNS cached answers and every FakeIP mapping |
+| `GET /api/outbounds` | Pool summaries and outbound groups with their active member |
+| `PUT /api/outbounds/{group}` | Switch a selector group: `{"member":"tag"}` |
+| `POST /api/outbounds/probe` | Dial every pool until ready and report the time taken |
+| `GET /api/events` | Server-Sent Events: `stats` every second, `activity` (opened and closed flows) at most every 500 ms |
+
+The connection list, kill, and `activity` events need `flow_tracker`, which is
+off by default. While it is off no per-flow state is kept and the data path is
+unchanged.
+
+```json
+"flow_tracker": {
+  "enabled": true,
+  "max_active": 4096,
+  "recent": 512
+}
+```
+
+`max_active` (default 4096, at most 65536) caps tracked active flows; flows
+beyond it are proxied but not listed. `recent` (default 512, at most 4096)
+is the ring of closed flows. A record holds the inbound (`socks5`, `http`,
+`redirect`, `tun`), network, source, target, sniffed host and protocol,
+matched rule, egress, pooled tunnel connection id, start and end times, and
+bytes sent and received. A SOCKS UDP association and a TUN UDP NAT mapping are
+one flow each, with target `*`. A kernel-spliced copy publishes its byte
+counts every 64 KiB and at close. At most 8 event streams run at once.
+Flushing DNS makes applications that cached a FakeIP address re-resolve: the
+stale address is refused until DNS assigns it again.
+
+Embedders can call the same operations on `api.Launcher`: `SetOutboundMode`,
+`TestRoute`, `SnapshotConnections`, `CloseConnection`, `FlushDNS`,
+`ReloadRoutes`, `ProbeOutbounds`, `OutboundGroups`, and `SelectOutbound`.
 
 ## Benchmarks
 

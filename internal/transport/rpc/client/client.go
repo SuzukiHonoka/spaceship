@@ -437,14 +437,22 @@ func (c *Client) Proxy(ctx context.Context, addr string, localAddr chan<- string
 			}
 		}()
 	}
-	return c.proxyStream(sessionCtx, cancel, stream, addr, localAddr, w, r)
+	return c.proxyStream(sessionCtx, cancel, stream, addr, localAddr, w, r, transport.FlowFromContext(ctx))
 }
 
-func (c *Client) proxyStream(ctx context.Context, cancel context.CancelFunc, stream proto.Proxy_ProxyClient, addr string, localAddr chan<- string, w io.Writer, r io.Reader) error {
+func (c *Client) proxyStream(ctx context.Context, cancel context.CancelFunc, stream proto.Proxy_ProxyClient, addr string, localAddr chan<- string, w io.Writer, r io.Reader, flow *transport.Flow) error {
 	start := time.Now()
 
 	//log.Printf("sending proto to rpc: %s", req.Host)
 	f := NewForwarder(ctx, cancel, stream, w, r)
+	// An admitted session's stream context predates the flow; the caller's
+	// context carries it.
+	if flow != nil {
+		f.flow = flow
+		if c.wrapper != nil {
+			flow.SetPoolConn(c.wrapper.ID)
+		}
+	}
 	if err := f.Start(addr, localAddr); err != nil && !errors.Is(err, context.Canceled) {
 		// Pass the forwarder error through; outer layers (http/socks) add the
 		// front-end context. Avoid "rpc client: proto failed: rpc: …" chains.

@@ -463,7 +463,20 @@ func (m *udpNATManager) runSession(
 	}
 	defer utils.Close(conn)
 
-	sessionCtx, cancel := context.WithCancel(sess.ctx)
+	// One flow per NAT mapping: it reaches any number of peers.
+	flowCtx, flow := sess.ctx, (*transport.Flow)(nil)
+	if transport.CurrentTracker() != nil {
+		flowCtx, flow = transport.StartFlow(sess.ctx, transport.FlowMeta{
+			Inbound: transport.InboundTUN,
+			Network: "udp",
+			Source:  endpointString(sess.clientIP, sess.clientPort),
+			Target:  "*",
+		}, nil)
+		flow.SetRoute(route.String(), "")
+	}
+	defer flow.Finish()
+
+	sessionCtx, cancel := context.WithCancel(flowCtx)
 	defer cancel()
 	stopClose := context.AfterFunc(sessionCtx, func() {
 		_ = conn.Close()
@@ -516,6 +529,7 @@ func (m *udpNATManager) runSession(
 				}
 				if len(item.payload) > 0 {
 					transport.GlobalStats.AddTx(uint64(len(item.payload)))
+					flow.AddTx(uint64(len(item.payload)))
 				}
 			}
 		}
@@ -553,6 +567,7 @@ func (m *udpNATManager) runSession(
 			sess.touch()
 			if len(payload) > 0 {
 				transport.GlobalStats.AddRx(uint64(len(payload)))
+				flow.AddRx(uint64(len(payload)))
 			}
 			peerIP := tcpipAddressFromNetip(peer.Addr().Unmap())
 			if err := m.service.writeUDPBack(
