@@ -51,7 +51,7 @@ func NormalizeRuleSets(in map[string]*RuleSet) ([]router.RuleSetSpec, error) {
 			Type:             strings.ToLower(strings.TrimSpace(spec.Type)),
 			Path:             strings.TrimSpace(spec.Path),
 			URL:              strings.TrimSpace(spec.URL),
-			DownloadOutbound: strings.ToLower(strings.TrimSpace(spec.DownloadOutbound)),
+			DownloadOutbound: strings.TrimSpace(spec.DownloadOutbound),
 			SHA256:           strings.TrimSpace(spec.SHA256),
 			UpdateInterval:   interval,
 			CachePath:        strings.TrimSpace(spec.CachePath),

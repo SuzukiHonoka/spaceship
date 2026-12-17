@@ -73,6 +73,31 @@ const (
 	maxPoolConnBytesMiB   = int64(1<<63-1) / (1024 * 1024)
 )
 
+func validateRuleSetOutbounds(specs []router.RuleSetSpec, serverAddr string, out *client.NormalizedOutbounds) error {
+	allowed := map[string]struct{}{string(router.EgressDirect): {}}
+	if serverAddr != "" {
+		allowed[string(router.EgressProxy)] = struct{}{}
+	}
+	if out != nil {
+		for tag := range out.Outbounds {
+			allowed[tag] = struct{}{}
+		}
+		for tag := range out.Groups {
+			allowed[tag] = struct{}{}
+		}
+	}
+	for _, spec := range specs {
+		tag := spec.DownloadOutbound
+		if tag == "" {
+			continue
+		}
+		if _, ok := allowed[tag]; !ok {
+			return fmt.Errorf("rule set %q download_outbound %q is not declared", spec.Name, tag)
+		}
+	}
+	return nil
+}
+
 func validatePoolLimits(prefix string, p *client.Pool) error {
 	if p == nil {
 		return nil
@@ -563,6 +588,9 @@ func (c *MixedConfig) Apply() error {
 	}
 	ruleSets, err := client.NormalizeRuleSets(c.RuleSets)
 	if err != nil {
+		return err
+	}
+	if err := validateRuleSetOutbounds(ruleSets, c.ServerAddr, normalizedOutbounds); err != nil {
 		return err
 	}
 	previousSets := router.CatalogSnapshot()

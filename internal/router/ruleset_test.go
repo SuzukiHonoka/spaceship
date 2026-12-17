@@ -221,3 +221,102 @@ func TestRuleSetHTTPSAndRefreshKeepsLastGood(t *testing.T) {
 	}
 	_ = tr.Close()
 }
+
+func TestTunnelRuleSetWaitsUntilPoolExists(t *testing.T) {
+	t.Cleanup(func() {
+		RestoreCatalog(nil)
+		_ = SetRoutes(Routes{{MatchType: TypeDefault, Destination: EgressDirect}})
+	})
+	err := LoadRuleSets(context.Background(), []RuleSetSpec{{
+		Name: "remote", Format: "text", Type: "domain",
+		URL: "https://example.com/list", DownloadOutbound: "proxy",
+		UpdateInterval: time.Minute,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !RuleSetsPending() {
+		t.Fatal("tunnel download should wait until the pool exists")
+	}
+	if err := SetRoutes(Routes{
+		{RuleSet: "remote", Destination: EgressDirect},
+		{MatchType: TypeDefault, Destination: EgressBlock},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetRoute("www.pending.example"); !errors.Is(err, transport.ErrBlocked) {
+		t.Fatalf("pending set = %v, want block", err)
+	}
+
+	body := []byte("pending.example\n")
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	prev := newRuleSetClient
+	newRuleSetClient = func(RuleSetSpec) (*http.Client, error) {
+		client := srv.Client()
+		client.Timeout = 5 * time.Second
+		return client, nil
+	}
+	defer func() { newRuleSetClient = prev }()
+	catalog.Load().sets["remote"].spec.URL = srv.URL + "/list"
+	if err := RefreshRuleSets(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if RuleSetsPending() {
+		t.Fatal("refresh left the set pending")
+	}
+	tr, err := GetRoute("www.pending.example")
+	if err != nil || tr.String() != "direct" {
+		t.Fatalf("after refresh = %v %v", tr, err)
+	}
+	_ = tr.Close()
+}
+
+func TestMalformedDownloadDoesNotReplaceCache(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "cache.txt")
+	good := []byte("good.example\n")
+	if err := os.WriteFile(cache, good, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("not-a-cidr\n"))
+	}))
+	defer srv.Close()
+	prev := newRuleSetClient
+	newRuleSetClient = func(RuleSetSpec) (*http.Client, error) {
+		client := srv.Client()
+		client.Timeout = 5 * time.Second
+		return client, nil
+	}
+	defer func() { newRuleSetClient = prev }()
+	_, err := loadRuleSet(context.Background(), RuleSetSpec{
+		Name: "cidrs", Format: "text", Type: "cidr",
+		URL: srv.URL + "/list", CachePath: cache, DownloadOutbound: "direct",
+	})
+	if err == nil {
+		t.Fatal("malformed cidr was accepted")
+	}
+	got, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(good) {
+		t.Fatalf("cache = %q, last good copy was replaced", got)
+	}
+}
+
+func TestRuleSetSHA256MustBeHex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "domains.txt")
+	if err := os.WriteFile(path, []byte("example.com\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := LoadRuleSets(context.Background(), []RuleSetSpec{{
+		Name: "web", Format: "text", Type: "domain", Path: path,
+		SHA256: strings.Repeat("z", 64),
+	}})
+	if err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("sha error = %v", err)
+	}
+}

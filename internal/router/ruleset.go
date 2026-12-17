@@ -10,9 +10,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -58,6 +60,9 @@ type compiledRuleSet struct {
 	format  string
 	typ     Type
 	fetched time.Time
+	// pending is a tunnel download that could not run because its pool was
+	// not initialized yet. RefreshRuleSets tries it again once the pool exists.
+	pending bool
 }
 
 type bundleFile struct {
@@ -114,10 +119,12 @@ func RefreshRuleSets(ctx context.Context) error {
 	changed := false
 	var joined error
 	for name, set := range cur.sets {
-		if set == nil || set.spec.URL == "" || set.spec.UpdateInterval <= 0 {
+		if set == nil || set.spec.URL == "" {
 			continue
 		}
-		if now.Sub(set.fetched) < set.spec.UpdateInterval {
+		// A pending set has not been fetched yet. Interval 0 still retries it
+		// once the outbound pool exists.
+		if !set.pending && (set.spec.UpdateInterval <= 0 || now.Sub(set.fetched) < set.spec.UpdateInterval) {
 			continue
 		}
 		loaded, err := loadRuleSet(ctx, set.spec)
@@ -188,6 +195,17 @@ func loadRuleSet(ctx context.Context, spec RuleSetSpec) (*compiledRuleSet, error
 		return nil, err
 	}
 	raw, fromCache, err := readRuleSetBytes(ctx, spec)
+	if errors.Is(err, errRuleSetOutboundNotReady) {
+		// Apply runs before the tunnel pool exists. Keep a placeholder and
+		// let the post-init refresh download it. A cache hit does not reach
+		// here.
+		return &compiledRuleSet{
+			spec:    spec,
+			format:  ruleSetFormat(spec),
+			typ:     Type(spec.Type),
+			pending: true,
+		}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -196,12 +214,27 @@ func loadRuleSet(ctx context.Context, spec RuleSetSpec) (*compiledRuleSet, error
 			return nil, err
 		}
 	}
+	parsed, err := parseRuleSet(spec, raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateRuleEntries(parsed); err != nil {
+		return nil, err
+	}
+	// Only a set that parsed is allowed to replace the cache file.
 	if spec.URL != "" && spec.CachePath != "" && !fromCache {
 		if err := writeAtomic(spec.CachePath, raw); err != nil {
 			return nil, err
 		}
 	}
-	return parseRuleSet(spec, raw)
+	return parsed, nil
+}
+
+func ruleSetFormat(spec RuleSetSpec) string {
+	if spec.Format == "" {
+		return "text"
+	}
+	return spec.Format
 }
 
 func validateRuleSetSpec(spec RuleSetSpec) error {
@@ -239,8 +272,11 @@ func validateRuleSetSpec(spec RuleSetSpec) error {
 	if spec.UpdateInterval != 0 && (spec.UpdateInterval < minRuleSetInterval || spec.UpdateInterval > maxRuleSetInterval) {
 		return fmt.Errorf("update interval must be between %s and %s", minRuleSetInterval, maxRuleSetInterval)
 	}
-	if spec.SHA256 != "" && len(strings.TrimSpace(spec.SHA256)) != 64 {
-		return fmt.Errorf("sha256 must be 64 hex characters")
+	if spec.SHA256 != "" {
+		decoded, err := hex.DecodeString(strings.TrimSpace(spec.SHA256))
+		if err != nil || len(decoded) != sha256.Size {
+			return fmt.Errorf("sha256 must be 64 hex characters")
+		}
 	}
 	return nil
 }
@@ -259,14 +295,13 @@ func readRuleSetBytes(ctx context.Context, spec RuleSetSpec) ([]byte, bool, erro
 		if err == nil {
 			return raw, false, nil
 		}
-		if spec.CachePath == "" {
-			return nil, false, err
+		if spec.CachePath != "" {
+			cached, cerr := readLimitedFile(spec.CachePath, limit)
+			if cerr == nil {
+				return cached, true, nil
+			}
 		}
-		cached, cerr := readLimitedFile(spec.CachePath, limit)
-		if cerr != nil {
-			return nil, false, err
-		}
-		return cached, true, nil
+		return nil, false, err
 	}
 	raw, err := readLimitedFile(spec.Path, limit)
 	return raw, false, err
@@ -281,6 +316,7 @@ func fetchRuleSet(ctx context.Context, spec RuleSetSpec, limit int64) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -320,33 +356,58 @@ func defaultRuleSetClient(spec RuleSetSpec) (*http.Client, error) {
 	}, nil
 }
 
+var errRuleSetOutboundNotReady = errors.New("rule set outbound is not initialized")
+
 func dialRuleSet(ctx context.Context, outbound, addr string) (net.Conn, error) {
 	if outbound == "" || outbound == string(EgressDirect) {
 		return transport.NewOutboundDialer(30*time.Second).DialContext(ctx, "tcp", addr)
 	}
 	tr, err := Egress(outbound).GetTransport()
 	if err != nil {
+		if strings.Contains(err.Error(), "not initialized") {
+			return nil, fmt.Errorf("%w: %w", errRuleSetOutboundNotReady, err)
+		}
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		_ = tr.Close()
+		return nil, err
+	}
+	// The HTTP dial context is canceled when DialContext returns. The tunnel
+	// has to live until the connection is closed, so Proxy gets its own
+	// context. Dial cancellation is bridged only until this function returns.
+	proxyCtx, proxyCancel := context.WithCancel(context.Background())
+	stopBridge := context.AfterFunc(ctx, proxyCancel)
 	srcR, srcW := io.Pipe()
 	dstR, dstW := io.Pipe()
 	go func() {
-		_ = tr.Proxy(ctx, addr, make(chan string, 1), dstW, srcR)
+		_ = tr.Proxy(proxyCtx, addr, make(chan string, 1), dstW, srcR)
 		_ = dstW.Close()
 		_ = srcR.Close()
 	}()
-	return &tunnelConn{r: dstR, w: srcW, closer: tr}, nil
+	if !stopBridge() || ctx.Err() != nil {
+		proxyCancel()
+		_ = srcW.Close()
+		_ = dstR.Close()
+		_ = tr.Close()
+		return nil, context.Cause(ctx)
+	}
+	return &tunnelConn{r: dstR, w: srcW, closer: tr, cancel: proxyCancel}, nil
 }
 
 type tunnelConn struct {
 	r      *io.PipeReader
 	w      *io.PipeWriter
 	closer io.Closer
+	cancel context.CancelFunc
 }
 
 func (c *tunnelConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
 func (c *tunnelConn) Write(p []byte) (int, error) { return c.w.Write(p) }
 func (c *tunnelConn) Close() error {
+	if c.cancel != nil {
+		c.cancel()
+	}
 	_ = c.w.Close()
 	_ = c.r.Close()
 	if c.closer != nil {
@@ -382,7 +443,7 @@ func readLimitedFile(path string, limit int64) ([]byte, error) {
 }
 
 func writeAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".ruleset-*")
@@ -502,6 +563,19 @@ func expandRuleSetRoutes(routes Routes) (Routes, error) {
 		if set == nil {
 			return nil, fmt.Errorf("route %d rule set %q is not loaded", i, route.RuleSet)
 		}
+		if set.pending {
+			cp := CloneRoute(route)
+			if cp.MatchType == "" {
+				// Exact with no entries matches nothing, so traffic stays on
+				// the following rules until the download completes.
+				cp.MatchType = TypeExact
+				if set.typ != "" {
+					cp.MatchType = set.typ
+				}
+			}
+			out = append(out, cp)
+			continue
+		}
 		if set.format == "text" {
 			if route.MatchType == "" {
 				route.MatchType = set.typ
@@ -541,6 +615,9 @@ func ruleSetLines(name string, typ Type) ([]string, error) {
 	if set == nil {
 		return nil, fmt.Errorf("rule set %q is not loaded", name)
 	}
+	if set.pending {
+		return nil, nil
+	}
 	if set.format == "text" {
 		if typ != set.typ {
 			return nil, fmt.Errorf("rule set %q type %q cannot supply %q", name, set.typ, typ)
@@ -556,6 +633,58 @@ func lookupRuleSet(name string) *compiledRuleSet {
 		return nil
 	}
 	return cat.sets[name]
+}
+
+// RuleSetsPending reports whether a tunnel download is still waiting for its pool.
+func RuleSetsPending() bool {
+	cat := catalog.Load()
+	if cat == nil {
+		return false
+	}
+	for _, set := range cat.sets {
+		if set != nil && set.pending {
+			return true
+		}
+	}
+	return false
+}
+
+func validateRuleEntries(set *compiledRuleSet) error {
+	if set == nil {
+		return nil
+	}
+	if set.format == "bundle" {
+		if err := validateCIDRs(set.bundle.CIDR); err != nil {
+			return err
+		}
+		return validateRegexps(set.bundle.Regex)
+	}
+	switch set.typ {
+	case TypeCIDR:
+		return validateCIDRs(set.text)
+	case TypeRegex:
+		return validateRegexps(set.text)
+	default:
+		return nil
+	}
+}
+
+func validateCIDRs(lines []string) error {
+	for _, line := range lines {
+		if _, err := netip.ParsePrefix(line); err != nil {
+			return fmt.Errorf("cidr %q: %w", line, err)
+		}
+	}
+	return nil
+}
+
+func validateRegexps(lines []string) error {
+	for _, line := range lines {
+		if _, err := regexp.Compile(line); err != nil {
+			return fmt.Errorf("regex %q: %w", line, err)
+		}
+	}
+	return nil
 }
 
 func (s *compiledRuleSet) section(typ Type) []string {

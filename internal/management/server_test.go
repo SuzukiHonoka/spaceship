@@ -287,4 +287,19 @@ func TestHandleRouteTest(t *testing.T) {
 	if got.Egress != router.EgressDirect || got.RuleName != "web" || got.MatchedValue != "mgmt.example" {
 		t.Fatalf("result = %+v", got)
 	}
+
+	cross := httptest.NewRequest(http.MethodPost, "/api/routes/test", strings.NewReader(`{"target":"www.mgmt.example"}`))
+	cross.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	handleRouteTest(rec, cross)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin status = %d", rec.Code)
+	}
+	same := httptest.NewRequest(http.MethodPost, "/api/routes/test", strings.NewReader(`{"target":"www.mgmt.example"}`))
+	same.Header.Set("Origin", "http://"+same.Host)
+	rec = httptest.NewRecorder()
+	handleRouteTest(rec, same)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same-origin status = %d body %s", rec.Code, rec.Body.String())
+	}
 }

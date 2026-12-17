@@ -177,6 +177,10 @@ func handleRouteTest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if crossOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	var req struct {
 		Target string `json:"target"`
 		IP     string `json:"ip"`
@@ -203,6 +207,19 @@ func handleRouteTest(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(result); err != nil {
 		log.Printf("management: encode route test error: %v", err)
 	}
+}
+
+// crossOrigin reports a browser Origin that is not this management host.
+// An empty Origin is a non-browser client and is allowed.
+func crossOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return false
+	}
+	if strings.EqualFold(origin, "http://"+r.Host) || strings.EqualFold(origin, "https://"+r.Host) {
+		return false
+	}
+	return true
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {

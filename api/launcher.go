@@ -74,6 +74,10 @@ func (l *Launcher) launchServer(ctx context.Context, cfg *config.MixedConfig) er
 	if cfg.Fallback != nil {
 		serverOptions = append(serverOptions, server.WithFallback(cfg.Fallback))
 	}
+	if err := finishRuleSetDownloads(ctx); err != nil {
+		return err
+	}
+
 	s, err := server.NewServer(
 		ctx,
 		cfg.Users,
@@ -191,6 +195,10 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		}
 	} else if err := client.Init(cfg.ServerAddr, cfg.Host, cfg.EnableTLS, cfg.Mux, cfg.CAs, cfg.TLSFingerprint); err != nil {
 		return fmt.Errorf("init client failed: %w", err)
+	}
+	// Pools exist now, so a rule set that waited during Apply can download.
+	if err := finishRuleSetDownloads(ctx); err != nil {
+		return err
 	}
 
 	// setup auth if set
@@ -364,6 +372,18 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 	err := errGroup.Wait()
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrSignalArrived) {
 		return fmt.Errorf("inbound process error: %w", err)
+	}
+	return nil
+}
+
+// finishRuleSetDownloads retries tunnel-backed sets that Apply could not
+// fetch. A set that still has no bytes must not be served.
+func finishRuleSetDownloads(ctx context.Context) error {
+	if err := router.RefreshRuleSets(ctx); err != nil {
+		log.Printf("rule set refresh: %v", err)
+	}
+	if router.RuleSetsPending() {
+		return errors.New("rule set download failed and no cache is available")
 	}
 	return nil
 }

@@ -484,7 +484,10 @@ against the optional `sha256`. A failed refresh keeps the last good copy in
 `cache_path`. `format` is `text` (one entry per line, `#` comments) or
 `bundle` (a JSON object with `exact`, `domain`, `cidr`, and `regex` arrays).
 Files default to a 16 MiB cap and cannot exceed 64 MiB. A set holds at most
-500,000 entries. `download_outbound` defaults to `direct`. `POST /api/routes/test`
+500,000 entries. `download_outbound` defaults to `direct` and must name
+`direct`, `proxy`, or a declared outbound. A tunnel download waits until that
+pool is up, and uses `cache_path` when a copy is already there. A download is
+written to the cache only after it parses. `POST /api/routes/test`
 with `{"target":"example.com"}` reports the rule that would match, without
 changing the route cache.
 
