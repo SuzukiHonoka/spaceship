@@ -113,8 +113,7 @@ func (s *Service) handleGeneralUDPPacket(id stack.TransportEndpointID, pkt *stac
 		if routeErr != nil {
 			return false
 		}
-		fixed, useFixed := s.fakePacketTarget(route, destination)
-		if handled, ok := s.udpNAT.handlePacket(id, pkt, destination, route, route.String(), flow, name, fixed, useFixed); handled {
+		if handled, ok := s.udpNAT.handlePacket(id, pkt, destination, route, route.String(), flow, name); handled {
 			return ok
 		}
 		// The route has no PacketSessionDialer, or its egress is in legacy
@@ -147,19 +146,9 @@ func (s *Service) handleFakeIPUDP(id stack.TransportEndpointID, pkt *stack.Packe
 	if err != nil {
 		return false
 	}
-	fixed, ok := s.fakePacketTarget(route, destination)
-	if !ok {
-		utils.Close(route)
-		return false
-	}
-	if s.udpNAT != nil && s.cfg.UDPMapping != UDPMappingAPD {
-		flow, validFlow := newUDPNATFlowKey(id, destination)
-		if validFlow {
-			if handled, accepted := s.udpNAT.handlePacket(id, pkt, destination, route, route.String(), flow, domain, fixed, true); handled {
-				return accepted
-			}
-		}
-	}
+	// 4-tuple sessions keep the app-facing FakeIP on replies and resolve the
+	// real dial target on the session goroutine. EIM would rewrite the
+	// outbound peer and share that rewrite across every destination.
 	return s.handleLegacyUDPPacket(id, pkt, route)
 }
 
@@ -474,7 +463,7 @@ func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.Transpo
 	}
 	dialTarget := destination.String()
 	if domain, ok := s.lookupFakeIP(destination.Addr()); ok {
-		host, herr := fakeDialHost(session.ctx, route, destination.Addr(), domain)
+		host, herr := s.fakeDialHost(session.ctx, route, destination.Addr(), domain)
 		if herr != nil {
 			return herr
 		}
@@ -615,7 +604,8 @@ func udpFlowError(errs ...error) error {
 // dialUDPPacket opens the route's packet connection. A transport without
 // PacketDialer is an error: falling back to a local UDP socket would bypass
 // the tunnel. Proxy transports keep DNS resolution on the far side when they
-// implement PacketTargetDialer; TUN destinations are already IP literals.
+// implement PacketTargetDialer. A recovered FakeIP domain is the one target
+// that is a host name; the legacy PacketDialer carries it to the far side.
 func dialUDPPacket(ctx context.Context, route transport.Transport, network, target string) (net.PacketConn, net.Addr, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -679,9 +669,23 @@ func dialUDPPacket(ctx context.Context, route transport.Transport, network, targ
 }
 
 func udpTargetAddr(target string) (net.Addr, error) {
-	parsed, err := netip.ParseAddrPort(target)
-	if err != nil {
-		return nil, fmt.Errorf("invalid udp target %s: %w", target, err)
+	if parsed, err := netip.ParseAddrPort(target); err == nil {
+		return net.UDPAddrFromAddrPort(parsed), nil
 	}
-	return net.UDPAddrFromAddrPort(parsed), nil
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || host == "" || port == "" {
+		return nil, fmt.Errorf("invalid udp target %s", target)
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil, fmt.Errorf("invalid udp target %s", target)
+	}
+	// The legacy PacketDialer was given the host at dial time and its
+	// connection is bound to it, so the address only names the peer.
+	return udpHostAddr(target), nil
 }
+
+// udpHostAddr is a host:port UDP peer that the far side resolves.
+type udpHostAddr string
+
+func (a udpHostAddr) Network() string { return "udp" }
+func (a udpHostAddr) String() string  { return string(a) }

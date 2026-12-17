@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	spaceshipDNS "github.com/SuzukiHonoka/spaceship/v2/internal/dns"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/forward"
@@ -342,6 +344,56 @@ func runKernelTUNIntegrationHelper(t *testing.T) {
 			t.Fatalf("response = %q, want PING", got)
 		}
 		assertKernelTarget(t, targetDialer.targets, "udp", "198.51.100.20:123")
+	})
+
+	// A connected socket accepts a reply only from the address it sent to.
+	// The tunnel receives the domain, and the reply must carry the FakeIP.
+	t.Run("IPv4 FakeIP UDP replies from the virtual address", func(t *testing.T) {
+		pool, err := spaceshipDNS.NewPool(spaceshipDNS.PoolConfig{
+			Prefix4:    netip.MustParsePrefix("198.18.0.0/15"),
+			MaxEntries: 16,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.SetFakeIP(pool)
+		defer service.SetFakeIP(nil)
+		fake, _, _ := pool.Assign("fake-udp.test")
+
+		conn, err := net.DialTimeout("udp4", net.JoinHostPort(fake.String(), "123"), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		response := make([]byte, 16)
+		n, err := conn.Read(response)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(response[:n]); got != "PING" {
+			t.Fatalf("response = %q, want PING", got)
+		}
+		assertKernelTarget(t, targetDialer.targets, "udp", "fake-udp.test:123")
+
+		stale, err := net.DialTimeout("udp4", "198.18.200.1:123", 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = stale.Close() }()
+		_ = stale.SetDeadline(time.Now().Add(time.Second))
+		_, _ = stale.Write([]byte("ping"))
+		if _, err := stale.Read(response); err == nil {
+			t.Fatal("an unmapped address in the range was answered")
+		}
+		select {
+		case target := <-targetDialer.targets:
+			t.Fatalf("unmapped address in the range was dialed as %s %s", target.network, target.address)
+		default:
+		}
 	})
 
 	cancel()

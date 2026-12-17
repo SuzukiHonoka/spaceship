@@ -78,8 +78,6 @@ type udpNATSession struct {
 	cancel   context.CancelFunc
 	sendCh   chan udpNATOutbound
 	activity atomic.Int64
-	useFixed bool
-	fixed    transport.PacketTarget
 	lruElem  *list.Element
 }
 
@@ -265,15 +263,12 @@ func (m *udpNATManager) enqueueExisting(
 
 func (m *udpNATManager) enqueue(sess *udpNATSession, destination netip.AddrPort, payload []byte) {
 	sess.touch()
-	target := transport.PacketTarget{Addr: destination, Port: destination.Port()}
-	if sess.useFixed {
-		// FakeIP: tunnel egress gets the domain, direct egress gets the real
-		// address. The virtual address is not written on the wire.
-		target = sess.fixed
-	}
 	item := udpNATOutbound{
 		payload: append([]byte(nil), payload...),
-		target:  target,
+		// Always address the original TUN destination. Sending a hostname
+		// would let the far end resolve a different IP, and replies from it
+		// would reach the app from an address it never sent to.
+		target: transport.PacketTarget{Addr: destination, Port: destination.Port()},
 	}
 	select {
 	case sess.sendCh <- item:
@@ -296,8 +291,6 @@ func (m *udpNATManager) handlePacket(
 	egressClass string,
 	flow udpNATFlowKey,
 	name string,
-	fixed transport.PacketTarget,
-	useFixed bool,
 ) (handled bool, ok bool) {
 	if m == nil {
 		return false, false
@@ -317,7 +310,7 @@ func (m *udpNATManager) handlePacket(
 
 	sess, created, admitted, fallback := m.getOrCreateSession(
 		key, id, pkt.NetworkProtocolNumber, family, flow, name,
-		destination, pkt.Data().AsRange().ToSlice(), fixed, useFixed,
+		destination, pkt.Data().AsRange().ToSlice(),
 	)
 	if fallback {
 		return false, false
@@ -343,8 +336,6 @@ func (m *udpNATManager) getOrCreateSession(
 	name string,
 	destination netip.AddrPort,
 	payload []byte,
-	fixed transport.PacketTarget,
-	useFixed bool,
 ) (sess *udpNATSession, created bool, admitted bool, fallback bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -365,8 +356,6 @@ func (m *udpNATManager) getOrCreateSession(
 		if s.beginFlow() {
 			m.recordFlowLocked(flow, key.egressClass, name)
 			sess = m.insertSessionLocked(key, id, netProto, family)
-			sess.useFixed = useFixed
-			sess.fixed = fixed
 			m.enqueue(sess, destination, payload)
 			return sess, true, true, false
 		}
@@ -386,8 +375,6 @@ func (m *udpNATManager) getOrCreateSession(
 		victim.cancel()
 		m.recordFlowLocked(flow, key.egressClass, name)
 		sess = m.insertSessionLocked(key, id, netProto, family)
-		sess.useFixed = useFixed
-		sess.fixed = fixed
 		m.enqueue(sess, destination, payload)
 		return sess, true, true, false
 	}
@@ -401,8 +388,6 @@ func (m *udpNATManager) getOrCreateSession(
 	}
 	m.recordFlowLocked(flow, key.egressClass, name)
 	sess = m.insertSessionLocked(key, id, netProto, family)
-	sess.useFixed = useFixed
-	sess.fixed = fixed
 	m.enqueue(sess, destination, payload)
 	return sess, true, true, false
 }

@@ -33,17 +33,31 @@ func installFakeIP(service *tun.Service, cfg tun.Config, inner dns.WireExchanger
 		TTL:         cfg.FakeIP.TTL,
 		Skip:        cfg.FakeIP.Skip,
 		ServerHosts: hosts,
-		Direct: func(name string) bool {
-			if !split {
-				return false
-			}
-			egress, ok := router.MatchDomainEgress(name)
-			return ok && egress == router.EgressDirect
-		},
+		Bypass:      fakeIPBypass(split),
 	})
 	service.SetExchanger(ex)
 	service.SetFakeIP(pool)
 	return nil
+}
+
+// fakeIPBypass keeps a name on the inner resolver. Block and blackhole names
+// always bypass the pool so the resolver refuses them. Direct names bypass it
+// under split DNS, which resolves them locally.
+func fakeIPBypass(split bool) func(name string) bool {
+	return func(name string) bool {
+		egress, ok := router.MatchDomainEgress(name)
+		if !ok {
+			return false
+		}
+		switch egress {
+		case router.EgressBlock, router.EgressBlackHole:
+			return true
+		case router.EgressDirect:
+			return split
+		default:
+			return false
+		}
+	}
 }
 
 func fakeIPServerHosts(cfg *config.MixedConfig) []string {

@@ -498,6 +498,10 @@ names, and the tunnel's own server name keep real answers. An address from
 that pool with no live mapping is rejected, and it is never dialed out the
 direct interface. HTTPS and SVCB answers for a virtual name carry no address
 hints. The pool defaults to 16384 entries and a 1 second TTL.
+Names that a rule sends to `block` or `blackhole` keep the resolver's refusal.
+FakeIP requires `tun.dns_hijack.enabled`, and it cannot be combined with
+`tun.auto_redirect`. UDP to a virtual address uses a per-flow session, so
+replies come back from the address the application sent to.
 
 ## Named Outbounds
 

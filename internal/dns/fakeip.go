@@ -38,9 +38,12 @@ type Pool struct {
 	slots    []fakeSlot
 	byDomain map[string]int
 	byAddr   map[netip.Addr]int
-	owned    map[netip.Addr]int
 	clock    int
 	has6     bool
+	// prefix4, prefix6, and reserved are fixed at NewPool and read without mu.
+	prefix4  netip.Prefix
+	prefix6  netip.Prefix
+	reserved map[netip.Addr]struct{}
 }
 
 type fakeSlot struct {
@@ -83,29 +86,53 @@ func NewPool(cfg PoolConfig) (*Pool, error) {
 		slots:    make([]fakeSlot, n),
 		byDomain: make(map[string]int, n),
 		byAddr:   make(map[netip.Addr]int, n*2),
-		owned:    make(map[netip.Addr]int, n*2),
 		has6:     len(v6) == n,
+		prefix4:  cfg.Prefix4.Masked(),
+		reserved: reserved,
+	}
+	if p.has6 {
+		p.prefix6 = cfg.Prefix6.Masked()
 	}
 	for i := range p.slots {
 		p.slots[i].addr4 = v4[i]
-		p.owned[v4[i]] = i
 		if p.has6 {
 			p.slots[i].addr6 = v6[i]
-			p.owned[v6[i]] = i
 		}
 	}
 	return p, nil
 }
 
-// Contains reports whether addr is one of the pool's virtual addresses.
+// Contains reports whether addr is inside a configured virtual range. Every
+// address in the range counts, including those beyond max entries and those
+// left by an earlier run, so none of them is dialed. Reserved addresses, such
+// as the TUN interface, are outside the pool.
 func (p *Pool) Contains(addr netip.Addr) bool {
 	if p == nil {
 		return false
 	}
+	addr = addr.Unmap()
+	if _, ok := p.reserved[addr]; ok {
+		return false
+	}
+	return p.prefix4.Contains(addr) || (p.has6 && p.prefix6.Contains(addr))
+}
+
+// Flush drops every mapping. A virtual address handed out before the flush is
+// stale afterwards and is rejected until DNS assigns it again.
+func (p *Pool) Flush() {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, ok := p.owned[addr.Unmap()]
-	return ok
+	for i := range p.slots {
+		p.slots[i].domain = ""
+		p.slots[i].used = false
+		p.slots[i].referenced = false
+	}
+	clear(p.byDomain)
+	clear(p.byAddr)
+	p.clock = 0
 }
 
 // Lookup returns the domain currently mapped to addr.
@@ -221,7 +248,9 @@ type Policy struct {
 	TTL         time.Duration
 	Skip        []string
 	ServerHosts []string
-	Direct      func(name string) bool
+	// Bypass reports a name that inner answers itself: a blocked name, so
+	// inner can refuse it, and a direct name under split DNS.
+	Bypass func(name string) bool
 }
 
 // FakeIPExchanger answers eligible A and AAAA queries from the pool. Every
@@ -288,7 +317,7 @@ func (e *FakeIPExchanger) eligible(name string) bool {
 	if skipFakeName(host, e.policy.Skip, e.policy.ServerHosts) {
 		return false
 	}
-	if e.policy.Direct != nil && e.policy.Direct(host) {
+	if e.policy.Bypass != nil && e.policy.Bypass(host) {
 		return false
 	}
 	return true

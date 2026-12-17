@@ -36,6 +36,7 @@ func (l *Launcher) clearRunState() {
 	l.runCtx = nil
 	l.tunEmbedded = false
 	l.dnsSplit = nil
+	l.fakeHosts = nil
 	l.tunMu.Unlock()
 }
 

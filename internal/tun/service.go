@@ -551,8 +551,6 @@ func (s *Service) setExchanger(exchanger spaceshipDNS.WireExchanger) {
 	s.exchanger = exchanger
 }
 
-// SetExchanger installs the resolver used for hijacked DNS. A nil value keeps
-// the tunnel exchanger New installed. Call it before Run.
 // fakeIPTable is the virtual pool DNS hijack fills and packet paths reverse.
 type fakeIPTable interface {
 	Lookup(netip.Addr) (string, bool)
@@ -579,6 +577,8 @@ func (s *Service) fakeTable() fakeIPTable {
 	return s.fakeIP
 }
 
+// SetExchanger installs the resolver used for hijacked DNS. A nil value keeps
+// the tunnel exchanger New installed. Call it before Run.
 func (s *Service) SetExchanger(exchanger spaceshipDNS.WireExchanger) {
 	if exchanger == nil {
 		return

@@ -118,7 +118,7 @@ func (s *Service) proxyTCP(conn net.Conn, id stack.TransportEndpointID) error {
 	defer utils.Close(route)
 	targetHost := router.DialHost(route, ip, name)
 	if fakeHit {
-		host, herr := fakeDialHost(s.ctx, route, destination.Addr(), fakeDomain)
+		host, herr := s.fakeDialHost(s.ctx, route, destination.Addr(), fakeDomain)
 		if herr != nil {
 			return herr
 		}

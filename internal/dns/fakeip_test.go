@@ -64,33 +64,57 @@ func TestFakeIPLookupEvictAndSkipReserved(t *testing.T) {
 	if !pool.Contains(v4) {
 		t.Fatal("evicted address left the pool")
 	}
-	var unused netip.Addr
-	for addr, idx := range pool.owned {
-		if !pool.slots[idx].used {
-			unused = addr
-			break
-		}
-	}
-	if !unused.IsValid() {
-		// The pool is full; clear one slot the way a restart would.
-		pool.mu.Lock()
-		idx := pool.byAddr[v4]
-		slot := &pool.slots[idx]
-		delete(pool.byDomain, slot.domain)
-		delete(pool.byAddr, slot.addr4)
-		if pool.has6 {
-			delete(pool.byAddr, slot.addr6)
-		}
-		slot.used = false
-		unused = slot.addr4
-		pool.mu.Unlock()
-	}
-	if domain, ok := pool.Lookup(unused); ok || domain != "" || !pool.Contains(unused) {
-		t.Fatalf("stale %s lookup=%q %v contains=%v", unused, domain, ok, pool.Contains(unused))
-	}
 	if pool.Contains(netip.MustParseAddr("198.18.0.1")) {
 		t.Fatal("interface address is treated as a fake-ip")
 	}
+}
+
+// TestFakeIPContainsWholeRange covers addresses the pool never allocates:
+// beyond max entries, or handed out by an earlier run with a larger pool.
+func TestFakeIPContainsWholeRange(t *testing.T) {
+	pool := testPool(t, 2)
+	for _, s := range []string{"198.18.0.0", "198.18.100.5", "198.19.255.255", "::ffff:198.18.100.5", "fc00::1:5", "fc00:3fff::1"} {
+		addr := netip.MustParseAddr(s)
+		if domain, ok := pool.Lookup(addr); ok {
+			t.Fatalf("unallocated %s mapped to %q", s, domain)
+		}
+		if !pool.Contains(addr) {
+			t.Fatalf("unallocated %s inside the range is outside the pool", s)
+		}
+	}
+	for _, s := range []string{"198.18.0.1", "198.18.0.2", "198.20.0.1", "198.17.255.255", "8.8.8.8", "fc00:4000::1", "2001:db8::1"} {
+		if pool.Contains(netip.MustParseAddr(s)) {
+			t.Fatalf("%s is treated as a fake-ip", s)
+		}
+	}
+
+	v4only, err := NewPool(PoolConfig{Prefix4: netip.MustParsePrefix("198.18.0.0/15"), MaxEntries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v4only.Contains(netip.MustParseAddr("fc00::1:5")) {
+		t.Fatal("ipv4-only pool contains an ipv6 address")
+	}
+}
+
+func TestFakeIPFlushMakesAddressesStale(t *testing.T) {
+	pool := testPool(t, 4)
+	v4, v6, _ := pool.Assign("alpha.example")
+	pool.Flush()
+	for _, addr := range []netip.Addr{v4, v6} {
+		if domain, ok := pool.Lookup(addr); ok {
+			t.Fatalf("flushed %s still maps to %q", addr, domain)
+		}
+		if !pool.Contains(addr) {
+			t.Fatalf("flushed %s left the pool", addr)
+		}
+	}
+	again, _, _ := pool.Assign("beta.example")
+	if domain, ok := pool.Lookup(again); !ok || domain != "beta.example" {
+		t.Fatalf("assign after flush: lookup = %q %v", domain, ok)
+	}
+	var nilPool *Pool
+	nilPool.Flush()
 }
 
 func TestFakeIPExchangerAnswersAndSkips(t *testing.T) {
@@ -100,8 +124,8 @@ func TestFakeIPExchangerAnswersAndSkips(t *testing.T) {
 		TTL:         time.Second,
 		Skip:        []string{"*.internal"},
 		ServerHosts: []string{"edge.example"},
-		Direct: func(name string) bool {
-			return name == "direct.example"
+		Bypass: func(name string) bool {
+			return name == "direct.example" || name == "blocked.example"
 		},
 	})
 	query := func(name string, qtype uint16) *dns.Msg {
@@ -138,8 +162,14 @@ func TestFakeIPExchangerAnswersAndSkips(t *testing.T) {
 	query("direct.example", dns.TypeA)
 	query("edge.example", dns.TypeA)
 	query("app.internal", dns.TypeA)
-	if inner.calls != before+4 {
-		t.Fatalf("inner calls = %d, want %d", inner.calls, before+4)
+	query("blocked.example", dns.TypeA)
+	query("blocked.example", dns.TypeAAAA)
+	query("blocked.example", dns.TypeHTTPS)
+	if inner.calls != before+7 {
+		t.Fatalf("inner calls = %d, want %d", inner.calls, before+7)
+	}
+	if _, ok := pool.byDomain["blocked.example"]; ok {
+		t.Fatal("a bypassed name was assigned a virtual address")
 	}
 	before = inner.calls
 	query("www.example.com", dns.TypeAAAA)

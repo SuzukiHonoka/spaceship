@@ -208,6 +208,16 @@ func NormalizeConfig(cfg Config) (Config, error) {
 			}
 		}
 	}
+	if cfg.FakeIP != nil {
+		if !cfg.DNS.Enabled {
+			return Config{}, errors.New("tun: fake_ip requires dns_hijack.enabled")
+		}
+		if cfg.AutoRedirect {
+			// Redirected TCP bypasses the TUN stack and cannot recover the
+			// domain behind a virtual address.
+			return Config{}, errors.New("tun: fake_ip cannot be combined with auto_redirect")
+		}
+	}
 	if cfg.AutoRedirect {
 		if runtime.GOOS != "linux" {
 			return Config{}, errors.New("tun: auto_redirect is only supported on Linux")
@@ -417,7 +427,15 @@ func FromClientConfig(raw *clientConfig.TUN, blockIPv6 bool) (Config, error) {
 			MaxInFlightPerConnection: raw.DNSHijack.MaxInFlightPerConnection,
 		}
 	}
-	fake, err := normalizeFakeIP(raw.FakeIP, addresses, blockIPv6)
+	// Hijacked DNS addresses are answered locally on every port, so the pool
+	// must not hand one out as a virtual address.
+	occupied := append([]netip.Prefix(nil), addresses...)
+	if cfg.DNS.Enabled {
+		for _, addr := range cfg.DNS.Addresses {
+			occupied = append(occupied, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	fake, err := normalizeFakeIP(raw.FakeIP, occupied, blockIPv6)
 	if err != nil {
 		return Config{}, err
 	}
