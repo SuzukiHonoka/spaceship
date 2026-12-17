@@ -476,6 +476,18 @@ SPACESHIP_TUN_INTEGRATION=1 \
 go test -count=1 -run '^TestKernelTUNIntegration$' ./internal/tun
 ```
 
+## Rule sets
+
+`rule_sets` names a list of match entries that a route selects with
+`rule_set`. `path` reads a local file. `url` must be `https` and is checked
+against the optional `sha256`. A failed refresh keeps the last good copy in
+`cache_path`. `format` is `text` (one entry per line, `#` comments) or
+`bundle` (a JSON object with `exact`, `domain`, `cidr`, and `regex` arrays).
+Files default to a 16 MiB cap and cannot exceed 64 MiB. A set holds at most
+500,000 entries. `download_outbound` defaults to `direct`. `POST /api/routes/test`
+with `{"target":"example.com"}` reports the rule that would match, without
+changing the route cache.
+
 ## Named Outbounds
 
 `server_addr` and `uuid` are still the outbound tagged `proxy`, and existing

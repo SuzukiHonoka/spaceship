@@ -9,14 +9,13 @@ package router
 // decisions, and a domain-only answer is not one of them.
 func MatchDomainEgress(fqdn string) (Egress, bool) {
 	key := normalizeRouteKey(fqdn)
-	routesMu.RLock()
-	defer routesMu.RUnlock()
-	for _, route := range routesCache {
+	routes := loadPublishedList()
+	for _, route := range routes {
 		if route == nil || route.MatchType == TypeCIDR {
 			continue
 		}
 		if route.Match(key) {
-			return routesCache.applyMode(route.Destination, ""), true
+			return routes.applyMode(route.Destination, ""), true
 		}
 	}
 	return "", false

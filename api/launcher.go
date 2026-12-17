@@ -382,6 +382,7 @@ func (l *Launcher) Launch(cfg *config.MixedConfig) error {
 	// main context
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go router.RunRuleSetRefresh(ctx)
 
 	// A watchdog armed by the stop signal must not outlive this call: an
 	// embedder keeps running after Launch returns.

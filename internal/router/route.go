@@ -61,10 +61,13 @@ func CloneRoute(r *Route) *Route {
 }
 
 type Route struct {
-	Sources     []string `json:"src"`
-	Ext         string   `json:"path,omitempty"`
-	Destination Egress   `json:"dst"`
-	MatchType   Type     `json:"type"`
+	Sources []string `json:"src"`
+	Ext     string   `json:"path,omitempty"`
+	RuleSet string   `json:"rule_set,omitempty"`
+	// Name is the label Explain reports. An empty name uses the rule set name.
+	Name        string `json:"name,omitempty"`
+	Destination Egress `json:"dst"`
+	MatchType   Type   `json:"type"`
 	cache       MatchCache
 }
 
@@ -106,6 +109,16 @@ func (r *Route) GenerateCache() error {
 			return err
 		}
 		sources = append(sources, fileSources...)
+	}
+	if r.RuleSet != "" {
+		lines, err := ruleSetLines(r.RuleSet, r.MatchType)
+		if err != nil {
+			return err
+		}
+		sources = append(sources, lines...)
+		if len(sources) > maxRuleSetEntries {
+			return fmt.Errorf("rule set %q exceeds %d entries", r.RuleSet, maxRuleSetEntries)
+		}
 	}
 	// Reset caches before rebuilding to ensure idempotency.
 	r.cache = MatchCache{}

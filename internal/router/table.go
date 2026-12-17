@@ -11,6 +11,10 @@ const maxCacheSize = 10000 // Maximum number of cached routes
 type cacheEntry struct {
 	key    string
 	egress Egress
+	// gen is the route generation that stored this entry. A lookup ignores
+	// entries from a previous generation so a mode switch or reload cannot
+	// serve a cached decision after the snapshot changes.
+	gen uint64
 	// referenced is the CLOCK "second-chance" bit: set on every Get (under a
 	// read lock) and consulted/cleared only during eviction (under the write
 	// lock). It lets reads avoid taking the write lock just to record recency.
@@ -36,13 +40,31 @@ func newSyncedRoutesTable(maxSize int) *syncedRoutesTable {
 }
 
 func (t *syncedRoutesTable) Set(k string, egress Egress) {
+	t.setIf(routeGen.Load(), k, egress)
+}
+
+// setIf stores egress only when gen is still the published generation.
+// A zero gen never writes, so a match against a private route slice cannot
+// fill the process cache.
+func (t *syncedRoutesTable) setIf(gen uint64, k string, egress Egress) {
+	if gen == 0 || routeGen.Load() != gen {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if routeGen.Load() != gen {
+		return
+	}
+	t.setLocked(gen, k, egress)
+}
 
+func (t *syncedRoutesTable) setLocked(gen uint64, k string, egress Egress) {
 	// If key exists, update and move to front
 	if elem, exists := t.cache[k]; exists {
 		t.lruList.MoveToFront(elem)
-		elem.Value.(*cacheEntry).egress = egress
+		entry := elem.Value.(*cacheEntry)
+		entry.egress = egress
+		entry.gen = gen
 		return
 	}
 
@@ -65,7 +87,7 @@ func (t *syncedRoutesTable) Set(k string, egress Egress) {
 	}
 
 	// Add new entry
-	entry := &cacheEntry{key: k, egress: egress}
+	entry := &cacheEntry{key: k, egress: egress, gen: gen}
 	elem := t.lruList.PushFront(entry)
 	t.cache[k] = elem
 }
@@ -82,6 +104,9 @@ func (t *syncedRoutesTable) Get(k string) (Egress, bool) {
 		return EgressUnknown, false
 	}
 	entry := elem.Value.(*cacheEntry)
+	if entry.gen != routeGen.Load() {
+		return EgressUnknown, false
+	}
 	if !entry.referenced.Load() {
 		entry.referenced.Store(true)
 	}

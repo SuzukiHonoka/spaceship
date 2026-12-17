@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -560,7 +561,16 @@ func (c *MixedConfig) Apply() error {
 	if !c.IPv6 {
 		routes = append(router.Routes{router.RouteBlockIPv6}, routes...)
 	}
+	ruleSets, err := client.NormalizeRuleSets(c.RuleSets)
+	if err != nil {
+		return err
+	}
+	previousSets := router.CatalogSnapshot()
+	if err := router.LoadRuleSets(context.Background(), ruleSets); err != nil {
+		return err
+	}
 	if err := router.SetRoutes(routes); err != nil {
+		router.RestoreCatalog(previousSets)
 		return err
 	}
 	if normalizedOutbounds != nil {

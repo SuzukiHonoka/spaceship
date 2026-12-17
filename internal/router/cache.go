@@ -3,41 +3,69 @@ package router
 import (
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
 )
 
+// publishedRoutes is an immutable compiled snapshot. Lookups load it without
+// taking routesMu. Writers publish a new pointer, bump routeGen, and reset
+// the result cache.
+type publishedRoutes struct {
+	list Routes
+	gen  uint64
+}
+
 var (
-	routesMu      sync.RWMutex
-	routesCache   Routes
-	routesVersion uint64
-	table         = newSyncedRoutesTable(maxCacheSize)
+	// routesMu serializes writers. Lookups do not take it.
+	routesMu     sync.Mutex
+	published    atomic.Pointer[publishedRoutes]
+	routeGen     atomic.Uint64
+	routeProgram Routes
+	table        = newSyncedRoutesTable(maxCacheSize)
 )
 
-func AddToFirstRoute(r *Route) error {
-	prepared, err := prepareRoutes(Routes{r})
-	if err != nil {
-		return err
+func loadPublished() (Routes, uint64) {
+	p := published.Load()
+	if p == nil {
+		return nil, 0
 	}
+	return p.list, p.gen
+}
+
+// publishLocked installs compiled and drops cached decisions. routesMu is held.
+func publishLocked(compiled Routes) {
+	gen := routeGen.Add(1)
+	published.Store(&publishedRoutes{list: compiled, gen: gen})
+	table.Reset()
+}
+
+func AddToFirstRoute(r *Route) error {
 	routesMu.Lock()
 	defer routesMu.Unlock()
-	routesCache = append(prepared, routesCache...)
-	routesVersion++
-	table.Reset()
-	return nil
+	program := make(Routes, 0, len(routeProgram)+1)
+	program = append(program, r)
+	program = append(program, routeProgram...)
+	return publishProgramLocked(program)
 }
 
 func AddToLastRoute(r *Route) error {
-	prepared, err := prepareRoutes(Routes{r})
+	routesMu.Lock()
+	defer routesMu.Unlock()
+	program := make(Routes, 0, len(routeProgram)+1)
+	program = append(program, routeProgram...)
+	program = append(program, r)
+	return publishProgramLocked(program)
+}
+
+func publishProgramLocked(program Routes) error {
+	prepared, err := prepareRoutes(program)
 	if err != nil {
 		return err
 	}
-	routesMu.Lock()
-	defer routesMu.Unlock()
-	routesCache = append(routesCache, prepared...)
-	routesVersion++
-	table.Reset()
+	routeProgram = cloneRoutes(program)
+	publishLocked(prepared)
 	return nil
 }
 
@@ -53,12 +81,11 @@ func normalizeRouteKey(dst string) string {
 
 func GetRoute(dst string) (transport.Transport, error) {
 	key := normalizeRouteKey(dst)
-	routesMu.RLock()
-	defer routesMu.RUnlock()
 	if route, ok := table.Get(key); ok {
 		return route.GetTransport()
 	}
-	return routesCache.GetRoute(key)
+	routes, gen := loadPublished()
+	return routes.getRoute(gen, key)
 }
 
 // GetRouteObserved selects a route when dialHost is the IP the client asked
@@ -79,12 +106,11 @@ func GetRouteObserved(dialHost, name string) (transport.Transport, error) {
 		return GetRoute(ipKey)
 	}
 	key := nameKey + "\x00" + ipKey
-	routesMu.RLock()
-	defer routesMu.RUnlock()
 	if route, ok := table.Get(key); ok {
 		return route.GetTransport()
 	}
-	return routesCache.getObserved(key, ipKey, nameKey)
+	routes, gen := loadPublished()
+	return routes.getObserved(gen, key, ipKey, nameKey)
 }
 
 // MatchEgress is the egress GetRouteObserved would select, without constructing
@@ -100,21 +126,19 @@ func MatchEgress(dialHost, name string) (Egress, error) {
 		return matchEgress(ipKey)
 	}
 	key := nameKey + "\x00" + ipKey
-	routesMu.RLock()
-	defer routesMu.RUnlock()
 	if egress, ok := table.Get(key); ok {
 		return egress, nil
 	}
-	return routesCache.observedEgress(key, ipKey, nameKey)
+	routes, gen := loadPublished()
+	return routes.observedEgress(gen, key, ipKey, nameKey)
 }
 
 func matchEgress(key string) (Egress, error) {
-	routesMu.RLock()
-	defer routesMu.RUnlock()
 	if egress, ok := table.Get(key); ok {
 		return egress, nil
 	}
-	return routesCache.findEgress(key, key, func(route *Route) bool { return route.Match(key) })
+	routes, gen := loadPublished()
+	return routes.findEgress(gen, key, key, func(route *Route) bool { return route.Match(key) })
 }
 
 // AnyRouteSupportsUDP reports whether any installed route has an egress capable
@@ -122,9 +146,7 @@ func matchEgress(key string) (Egress, error) {
 // clients fall back to TCP rather than holding an association whose every
 // datagram would be dropped at dial time.
 func AnyRouteSupportsUDP() bool {
-	routesMu.RLock()
-	defer routesMu.RUnlock()
-	for _, route := range routesCache {
+	for _, route := range loadPublishedList() {
 		if route != nil && route.Destination.SupportsUDP() {
 			return true
 		}
@@ -132,28 +154,15 @@ func AnyRouteSupportsUDP() bool {
 	return false
 }
 
+func loadPublishedList() Routes {
+	list, _ := loadPublished()
+	return list
+}
+
 func GenerateCache() error {
-	for {
-		routesMu.RLock()
-		snapshot := cloneRoutes(routesCache)
-		version := routesVersion
-		routesMu.RUnlock()
-
-		if err := snapshot.GenerateCache(); err != nil {
-			return err
-		}
-
-		routesMu.Lock()
-		if version != routesVersion {
-			routesMu.Unlock()
-			continue
-		}
-		routesCache = snapshot
-		routesVersion++
-		table.Reset()
-		routesMu.Unlock()
-		return nil
-	}
+	routesMu.Lock()
+	defer routesMu.Unlock()
+	return publishProgramLocked(routeProgram)
 }
 
 func SetRoutes(r Routes) error {
@@ -161,21 +170,22 @@ func SetRoutes(r Routes) error {
 	if err != nil {
 		return err
 	}
-
 	routesMu.Lock()
 	defer routesMu.Unlock()
-	routesCache = prepared
-	routesVersion++
-	table.Reset()
+	routeProgram = cloneRoutes(r)
+	publishLocked(prepared)
 	return nil
 }
 
 func prepareRoutes(routes Routes) (Routes, error) {
-	prepared := cloneRoutes(routes)
-	if err := prepared.GenerateCache(); err != nil {
+	expanded, err := expandRuleSets(cloneRoutes(routes))
+	if err != nil {
 		return nil, err
 	}
-	return prepared, nil
+	if err := expanded.GenerateCache(); err != nil {
+		return nil, err
+	}
+	return expanded, nil
 }
 
 func cloneRoutes(routes Routes) Routes {

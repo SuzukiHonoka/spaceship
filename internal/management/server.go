@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	rpcClient "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
 	rpcServer "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/server"
@@ -92,6 +94,7 @@ func handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/stats", handleStats)
 	mux.HandleFunc("/api/health", handleHealth)
+	mux.HandleFunc("/api/routes/test", handleRouteTest)
 	return loopbackGuard(mux)
 }
 
@@ -166,6 +169,39 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		log.Printf("management: encode stats error: %v", err)
+	}
+}
+
+func handleRouteTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Target string `json:"target"`
+		IP     string `json:"ip"`
+		Name   string `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	var (
+		result router.MatchResult
+		err    error
+	)
+	if req.IP != "" || req.Name != "" {
+		result, err = router.ExplainObserved(req.IP, req.Name)
+	} else {
+		result, err = router.Explain(req.Target)
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(result); err != nil {
+		log.Printf("management: encode route test error: %v", err)
 	}
 }
 

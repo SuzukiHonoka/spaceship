@@ -7,8 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 )
 
 func TestIPIsLoopback(t *testing.T) {
@@ -259,4 +262,29 @@ func TestHandleStats_EncodeErrorIsHandled(t *testing.T) {
 	w := &failingResponseWriter{header: make(http.Header)}
 	// Must not panic even when the response writer fails.
 	handleStats(w, req)
+}
+
+func TestHandleRouteTest(t *testing.T) {
+	t.Cleanup(func() {
+		_ = router.SetRoutes(router.Routes{router.CloneRoute(router.RouteClientDefault)})
+	})
+	if err := router.SetRoutes(router.Routes{
+		{Name: "web", MatchType: router.TypeDomain, Sources: []string{"mgmt.example"}, Destination: router.EgressDirect},
+		{MatchType: router.TypeDefault, Destination: router.EgressBlock},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/routes/test", strings.NewReader(`{"target":"www.mgmt.example"}`))
+	rec := httptest.NewRecorder()
+	handleRouteTest(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+	}
+	var got router.MatchResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Egress != router.EgressDirect || got.RuleName != "web" || got.MatchedValue != "mgmt.example" {
+		t.Fatalf("result = %+v", got)
+	}
 }

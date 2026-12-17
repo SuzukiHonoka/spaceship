@@ -21,10 +21,15 @@ func (r Routes) GenerateCache() error {
 }
 
 func (r Routes) GetRoute(dst string) (transport.Transport, error) {
-	// dst is expected to already be a normalizeRouteKey result when called from
-	// the package GetRoute entrypoint; normalize again so direct callers are safe.
+	// A direct call does not write the process cache. The package GetRoute
+	// entrypoint passes the published generation.
 	key := normalizeRouteKey(dst)
-	egress, err := r.findEgress(key, key, func(route *Route) bool { return route.Match(key) })
+	return r.getRoute(0, key)
+}
+
+func (r Routes) getRoute(gen uint64, dst string) (transport.Transport, error) {
+	key := normalizeRouteKey(dst)
+	egress, err := r.findEgress(gen, key, key, func(route *Route) bool { return route.Match(key) })
 	if err != nil {
 		return nil, err
 	}
@@ -32,15 +37,15 @@ func (r Routes) GetRoute(dst string) (transport.Transport, error) {
 }
 
 // findEgress returns the first route for which match reports true and caches
-// that egress under cacheKey. errKey is the destination named in the error
-// when nothing matches. The caller holds routesMu for reading.
-func (r Routes) findEgress(cacheKey, errKey string, match func(*Route) bool) (Egress, error) {
+// that egress under cacheKey when gen is still current. errKey is the
+// destination named in the error when nothing matches.
+func (r Routes) findEgress(gen uint64, cacheKey, errKey string, match func(*Route) bool) (Egress, error) {
 	egress, err := r.firstEgress(errKey, match)
 	if err != nil {
 		return "", err
 	}
 	egress = r.applyMode(egress, cacheKey)
-	table.Set(cacheKey, egress)
+	table.setIf(gen, cacheKey, egress)
 	return egress, nil
 }
 
@@ -60,8 +65,8 @@ func (r Routes) firstEgress(errKey string, match func(*Route) bool) (Egress, err
 
 // getObserved is the transport observedEgress selects. The caller holds
 // routesMu for reading.
-func (r Routes) getObserved(cacheKey, ipKey, nameKey string) (transport.Transport, error) {
-	egress, err := r.observedEgress(cacheKey, ipKey, nameKey)
+func (r Routes) getObserved(gen uint64, cacheKey, ipKey, nameKey string) (transport.Transport, error) {
+	egress, err := r.observedEgress(gen, cacheKey, ipKey, nameKey)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +75,6 @@ func (r Routes) getObserved(cacheKey, ipKey, nameKey string) (transport.Transpor
 
 // observedEgress matches name rules against nameKey and CIDR rules against
 // ipKey, first match winning, and caches the result under cacheKey. The caller
-// holds routesMu for reading.
 //
 // Direct dials the IP the client supplied, not the recovered name, and that
 // name is whatever the client chose to send. So a name rule that selects
@@ -79,7 +83,7 @@ func (r Routes) getObserved(cacheKey, ipKey, nameKey string) (transport.Transpor
 // earlier direct rule. The default rule says nothing about the address, so an
 // allowlist of direct names in front of a default block keeps working. Proxy
 // and forward dial the name itself and are unaffected.
-func (r Routes) observedEgress(cacheKey, ipKey, nameKey string) (Egress, error) {
+func (r Routes) observedEgress(gen uint64, cacheKey, ipKey, nameKey string) (Egress, error) {
 	egress, err := r.firstEgress(nameKey, func(route *Route) bool {
 		return matchObserved(route, ipKey, nameKey)
 	})
@@ -90,7 +94,7 @@ func (r Routes) observedEgress(cacheKey, ipKey, nameKey string) (Egress, error) 
 		egress = EgressBlock
 	}
 	egress = r.applyMode(egress, ipKey)
-	table.Set(cacheKey, egress)
+	table.setIf(gen, cacheKey, egress)
 	return egress, nil
 }
 
@@ -117,9 +121,7 @@ func (r Routes) addressBlocked(ipKey string) bool {
 // the IP: the recovered name might still match that rule.
 func decidedIPEgress(ip string) (Egress, bool) {
 	key := normalizeRouteKey(ip)
-	routesMu.RLock()
-	defer routesMu.RUnlock()
-	for _, route := range routesCache {
+	for _, route := range loadPublishedList() {
 		if route == nil {
 			continue
 		}
@@ -166,9 +168,7 @@ func IPNeedsSniff(ip string) bool {
 // without the mode rewrite. decidedIPEgress stays mode-free so a block rule
 // remains decisive.
 func effectiveEgress(egress Egress, ip string) Egress {
-	routesMu.RLock()
-	defer routesMu.RUnlock()
-	return routesCache.applyMode(egress, normalizeRouteKey(ip))
+	return loadPublishedList().applyMode(egress, normalizeRouteKey(ip))
 }
 
 // AdmitProxyFirst reports whether an IP connection should be authenticated to
@@ -186,15 +186,14 @@ func AdmitProxyFirst(ip string) bool {
 // that an earlier name rule can still select waits for the flight.
 func tunnelToAdmit(ip string) (Egress, bool) {
 	key := normalizeRouteKey(ip)
-	routesMu.RLock()
-	defer routesMu.RUnlock()
+	routes := loadPublishedList()
 	var (
 		skips bool
 		have  bool
 		tag   Egress
 	)
 	note := func(dest Egress) {
-		eff := routesCache.applyMode(dest, key)
+		eff := routes.applyMode(dest, key)
 		if eff == EgressBlock || eff == EgressBlackHole {
 			return
 		}
@@ -215,7 +214,7 @@ func tunnelToAdmit(ip string) (Egress, bool) {
 		if skips {
 			return "", false
 		}
-		eff := routesCache.applyMode(dest, key)
+		eff := routes.applyMode(dest, key)
 		switch {
 		case eff.IsTunnel():
 			if have && tag != eff {
@@ -231,7 +230,7 @@ func tunnelToAdmit(ip string) (Egress, bool) {
 			return "", false
 		}
 	}
-	for _, route := range routesCache {
+	for _, route := range routes {
 		if route == nil {
 			continue
 		}

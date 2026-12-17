@@ -32,7 +32,8 @@ func SetOutboundMode(mode Mode) {
 	}
 	routesMu.Lock()
 	outboundMode.Store(int32(mode))
-	table.Reset()
+	list, _ := loadPublished()
+	publishLocked(list)
 	routesMu.Unlock()
 }
 
@@ -49,7 +50,8 @@ func SetDefaultOutbound(tag string) {
 	}
 	routesMu.Lock()
 	defaultOutbound.Store(&tag)
-	table.Reset()
+	list, _ := loadPublished()
+	publishLocked(list)
 	routesMu.Unlock()
 }
 
@@ -63,7 +65,7 @@ func DefaultOutbound() string {
 
 // applyMode rewrites a matched egress. Block and blackhole always win, and a
 // blocked address stays blocked in every mode, including the IPv6 ::/0 rule.
-// The caller holds routesMu.
+// r is the published snapshot. Mode and the default outbound are atomics.
 func (r Routes) applyMode(egress Egress, ipHint string) Egress {
 	mode := Mode(outboundMode.Load())
 	if mode == ModeRule {

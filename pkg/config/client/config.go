@@ -51,6 +51,8 @@ type Client struct {
 	// DefaultOutbound is the tag ModeGlobal uses. Empty keeps "proxy" when
 	// that tag exists.
 	DefaultOutbound string `json:"default_outbound,omitempty"`
+	// RuleSets are named match lists referenced by route.rule_set.
+	RuleSets map[string]*RuleSet `json:"rule_sets,omitempty"`
 }
 
 // Pool configures client gRPC connection health monitoring and graceful
