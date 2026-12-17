@@ -177,8 +177,18 @@ func checkRouteDestinations(destinations []string, names map[string]struct{}) er
 			return fmt.Errorf("route %d destination is empty", i)
 		}
 		switch destination {
-		case "direct", "proxy", "block", "blackhole", "forward":
+		case "direct", "block", "blackhole", "forward":
 			continue
+		case "proxy":
+			// No outbound section keeps the legacy proxy pool. Once outbounds
+			// exist, proxy is valid only as server_addr or a declared tag.
+			if names == nil {
+				continue
+			}
+			if _, ok := names[destination]; ok {
+				continue
+			}
+			return fmt.Errorf("route %d destination %q is not a known outbound or group", i, destination)
 		}
 		if _, ok := names[destination]; !ok {
 			return fmt.Errorf("route %d destination %q is not a known outbound or group", i, destination)

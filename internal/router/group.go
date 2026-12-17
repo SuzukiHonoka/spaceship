@@ -132,9 +132,11 @@ func (g *groupState) current() string {
 }
 
 // groupTarget resolves name. isGroup is false when name is not a group.
-// leaf is the outbound pool to dial. first is the group's immediate member,
-// which failover counts. Both are empty when name is not a group.
-func groupTarget(name string) (leaf, first string, isGroup bool, err error) {
+// leaf is the outbound pool to dial. failoverGroup is the innermost failover
+// group on the path, and failoverMember is the member it had selected. A
+// selector wrapped around a failover therefore counts failures on the inner
+// group. The failover results are empty when the path has no failover group.
+func groupTarget(name string) (leaf, failoverGroup, failoverMember string, isGroup bool, err error) {
 	seen := make(map[string]struct{}, 4)
 	cur := name
 	for range 8 {
@@ -143,30 +145,31 @@ func groupTarget(name string) (leaf, first string, isGroup bool, err error) {
 		groupMu.Unlock()
 		if g == nil {
 			if cur != name {
-				return cur, first, true, nil
+				return cur, failoverGroup, failoverMember, true, nil
 			}
-			return "", "", false, nil
+			return "", "", "", false, nil
 		}
 		if _, ok := seen[cur]; ok {
-			return "", "", true, fmt.Errorf("outbound group cycle at %q", cur)
+			return "", "", "", true, fmt.Errorf("outbound group cycle at %q", cur)
 		}
 		seen[cur] = struct{}{}
 		next := g.current()
 		if next == "" {
-			return "", "", true, fmt.Errorf("outbound group %q has no member", cur)
+			return "", "", "", true, fmt.Errorf("outbound group %q has no member", cur)
 		}
-		if first == "" {
-			first = next
+		if g.kind == "failover" {
+			failoverGroup = cur
+			failoverMember = next
 		}
 		cur = next
 	}
-	return "", "", true, fmt.Errorf("outbound group %q is too deep", name)
+	return "", "", "", true, fmt.Errorf("outbound group %q is too deep", name)
 }
 
 // resolveDialTag is the pool tag a probe or dial should use. A group name is
 // walked to its current leaf. Anything else is returned unchanged.
 func resolveDialTag(tag string) (string, error) {
-	leaf, _, isGroup, err := groupTarget(tag)
+	leaf, _, _, isGroup, err := groupTarget(tag)
 	if err != nil {
 		return "", err
 	}

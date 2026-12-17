@@ -158,7 +158,17 @@ func IPNeedsSniff(ip string) bool {
 	if !ok {
 		return true
 	}
-	return egress == EgressProxy || egress == EgressForward
+	egress = effectiveEgress(egress, ip)
+	return egress.IsTunnel() || egress == EgressForward
+}
+
+// effectiveEgress applies the outbound mode to a decision that was read
+// without the mode rewrite. decidedIPEgress stays mode-free so a block rule
+// remains decisive.
+func effectiveEgress(egress Egress, ip string) Egress {
+	routesMu.RLock()
+	defer routesMu.RUnlock()
+	return routesCache.applyMode(egress, normalizeRouteKey(ip))
 }
 
 // AdmitProxyFirst reports whether an IP connection should be authenticated to
@@ -167,10 +177,60 @@ func IPNeedsSniff(ip string) bool {
 // direct, blackhole, or forward from this table; those wait for the flight,
 // because that flight can choose an egress that never touches the tunnel.
 func AdmitProxyFirst(ip string) bool {
+	_, ok := tunnelToAdmit(ip)
+	return ok
+}
+
+// tunnelToAdmit is the single tunnel a recovered name cannot replace.
+// Block and blackhole do not dial. Any direct, forward, or second tunnel
+// that an earlier name rule can still select waits for the flight.
+func tunnelToAdmit(ip string) (Egress, bool) {
 	key := normalizeRouteKey(ip)
 	routesMu.RLock()
 	defer routesMu.RUnlock()
-	var proxyPossible, skipsTunnel bool
+	var (
+		skips bool
+		have  bool
+		tag   Egress
+	)
+	note := func(dest Egress) {
+		eff := routesCache.applyMode(dest, key)
+		if eff == EgressBlock || eff == EgressBlackHole {
+			return
+		}
+		if !eff.IsTunnel() {
+			skips = true
+			return
+		}
+		if !have {
+			have = true
+			tag = eff
+			return
+		}
+		if tag != eff {
+			skips = true
+		}
+	}
+	decide := func(dest Egress) (Egress, bool) {
+		if skips {
+			return "", false
+		}
+		eff := routesCache.applyMode(dest, key)
+		switch {
+		case eff.IsTunnel():
+			if have && tag != eff {
+				return "", false
+			}
+			return eff, true
+		case eff == EgressBlock || eff == EgressBlackHole:
+			if have {
+				return tag, true
+			}
+			return "", false
+		default:
+			return "", false
+		}
+	}
 	for _, route := range routesCache {
 		if route == nil {
 			continue
@@ -180,41 +240,20 @@ func AdmitProxyFirst(ip string) bool {
 			if !route.Match(key) {
 				continue
 			}
-			return admitProxyDecision(route.Destination, proxyPossible, skipsTunnel)
+			return decide(route.Destination)
 		case TypeDefault:
-			return admitProxyDecision(route.Destination, proxyPossible, skipsTunnel)
+			return decide(route.Destination)
 		default:
 			if route.Match(key) {
-				return admitProxyDecision(route.Destination, proxyPossible, skipsTunnel)
+				return decide(route.Destination)
 			}
-			switch route.Destination {
-			case EgressProxy:
-				proxyPossible = true
-			case EgressBlock:
-				// Block refuses the name. It does not dial locally.
-			default:
-				skipsTunnel = true
-			}
+			note(route.Destination)
 		}
 	}
-	if skipsTunnel {
-		return false
+	if skips || !have {
+		return "", false
 	}
-	return proxyPossible
-}
-
-func admitProxyDecision(dest Egress, proxyPossible, skipsTunnel bool) bool {
-	if skipsTunnel {
-		return false
-	}
-	switch dest {
-	case EgressProxy:
-		return true
-	case EgressBlock:
-		return proxyPossible
-	default:
-		return false
-	}
+	return tag, true
 }
 
 func matchObserved(route *Route, ipKey, nameKey string) bool {

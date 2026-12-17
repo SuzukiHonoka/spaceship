@@ -2,8 +2,9 @@ package dns
 
 import (
 	"context"
-	"errors"
+	"fmt"
 
+	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 	rpcClient "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
 	proto "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/proto"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
@@ -23,14 +24,11 @@ func NewRPCExchanger() WireExchanger {
 }
 
 func (rpcExchanger) Exchange(ctx context.Context, wireQuery []byte, network proto.Network, blockIPv6 bool) ([]byte, error) {
-	client, err := rpcClient.New()
+	client, err := dialDefaultTunnel()
 	if err != nil {
 		return nil, err
 	}
 	defer utils.Close(client)
-	if client == nil {
-		return nil, errors.New("dns: rpc client is nil")
-	}
 	return client.DnsExchange(ctx, wireQuery, network, blockIPv6)
 }
 
@@ -44,14 +42,11 @@ type legacyResolver interface {
 type rpcLegacyResolver struct{}
 
 func (rpcLegacyResolver) Resolve(ctx context.Context, query *dns.Msg, blockIPv6 bool) ([]dns.RR, int, error) {
-	client, err := rpcClient.New()
+	client, err := dialDefaultTunnel()
 	if err != nil {
 		return nil, dns.RcodeServerFailure, err
 	}
 	defer utils.Close(client)
-	if client == nil {
-		return nil, dns.RcodeServerFailure, errors.New("dns: rpc client is nil")
-	}
 
 	requests := make([]*rpcClient.DnsRequest, 0, len(query.Question))
 	for _, question := range query.Question {
@@ -62,4 +57,20 @@ func (rpcLegacyResolver) Resolve(ctx context.Context, query *dns.Msg, blockIPv6 
 		})
 	}
 	return client.DnsResolve(ctx, requests)
+}
+
+// dialDefaultTunnel checks out the outbound global mode and failover use.
+// Legacy configs keep that tag at "proxy".
+func dialDefaultTunnel() (*rpcClient.Client, error) {
+	tag := router.DefaultOutbound()
+	tr, err := router.Egress(tag).GetTransport()
+	if err != nil {
+		return nil, err
+	}
+	client, ok := tr.(*rpcClient.Client)
+	if !ok || client == nil {
+		utils.Close(tr)
+		return nil, fmt.Errorf("dns: default outbound %q is not a tunnel", tag)
+	}
+	return client, nil
 }

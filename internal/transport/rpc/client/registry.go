@@ -3,11 +3,13 @@ package client
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync/atomic"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 )
 
 // ProxyPool is the tag legacy server_addr and uuid register under.
@@ -93,9 +95,33 @@ func EnsureReady(c *Client) error {
 	if c == nil || c.wrapper == nil {
 		return fmt.Errorf("nil client")
 	}
+	if c.wrapper.getState() == connectivity.Ready {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), defaultReadyWaitTimeout)
 	defer cancel()
 	return waitForWrapperReady(ctx, c.wrapper)
+}
+
+// snapshotPools returns the live pools in tag order. A nil registry is an
+// empty list, which telemetry reports as "not initialized".
+func snapshotPools() []*OutboundPool {
+	reg := registry.Load()
+	if reg == nil || len(reg.pools) == 0 {
+		return nil
+	}
+	tags := make([]string, 0, len(reg.pools))
+	for tag, pool := range reg.pools {
+		if pool != nil && pool.queue != nil {
+			tags = append(tags, tag)
+		}
+	}
+	sort.Strings(tags)
+	out := make([]*OutboundPool, len(tags))
+	for i, tag := range tags {
+		out[i] = reg.pools[tag]
+	}
+	return out
 }
 
 // Probe dials the named pool and waits until it is ready. A pooled connection

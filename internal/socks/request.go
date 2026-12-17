@@ -225,17 +225,13 @@ func (s *Server) handleConnectIP(ctx context.Context, conn ConnWriter, req *Requ
 		return nil
 	}
 
-	var admitted transport.AdmittedSession
-	if router.AdmitProxyFirst(dialHost) {
-		var err error
-		admitted, err = router.AdmitProxy(ctx)
-		if err != nil {
-			log.Printf("socks: %s rejected: %v", dialHost, err)
-			if err = sendReply(conn, networkUnreachable, nil); err != nil {
-				return fmt.Errorf("failed to send reply: %w", err)
-			}
-			return nil
+	admitted, err := router.AdmitIfSettled(ctx, dialHost)
+	if err != nil {
+		log.Printf("socks: %s rejected: %v", dialHost, err)
+		if err = sendReply(conn, networkUnreachable, nil); err != nil {
+			return fmt.Errorf("failed to send reply: %w", err)
 		}
+		return nil
 	}
 	defer utils.Close(admitted)
 

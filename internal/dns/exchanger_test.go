@@ -3,8 +3,10 @@ package dns
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 
+	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
 	rpcClient "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
 	proto "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/proto"
@@ -106,5 +108,29 @@ func TestRPCExchangerAndLegacyResolver(t *testing.T) {
 	rrs, rcode, err := (rpcLegacyResolver{}).Resolve(context.Background(), query, true)
 	if err != nil || rcode != mdns.RcodeSuccess || len(rrs) != 1 {
 		t.Fatalf("Resolve() = (%v, %d, %v), want 1 RR with RcodeSuccess", rrs, rcode, err)
+	}
+}
+
+func TestTunnelDNSUsesDefaultOutbound(t *testing.T) {
+	rpcClient.Destroy()
+	t.Cleanup(func() {
+		rpcClient.Destroy()
+		router.SetDefaultOutbound("")
+	})
+	if err := rpcClient.Init("127.0.0.1:1", "", false, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	router.SetDefaultOutbound("tokyo")
+	query := new(mdns.Msg).SetQuestion("tokyo.example.", mdns.TypeA)
+	wireQuery, err := query.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewRPCExchanger().Exchange(context.Background(), wireQuery, proto.Network_UDP, false)
+	if err == nil || !strings.Contains(err.Error(), "tokyo") {
+		t.Fatalf("Exchange() = %v, want the tokyo pool", err)
+	}
+	if _, _, err = (rpcLegacyResolver{}).Resolve(context.Background(), query, false); err == nil || !strings.Contains(err.Error(), "tokyo") {
+		t.Fatalf("Resolve() = %v, want the tokyo pool", err)
 	}
 }

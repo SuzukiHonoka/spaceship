@@ -53,3 +53,36 @@ func TestMatchDomainEgressNoMatch(t *testing.T) {
 		t.Fatalf("MatchDomainEgress(only.example.) = %q, %v", got, ok)
 	}
 }
+
+func TestMatchDomainEgressHonorsOutboundMode(t *testing.T) {
+	t.Cleanup(func() {
+		SetOutboundMode(ModeRule)
+		SetDefaultOutbound("")
+		_ = SetRoutes(Routes{{MatchType: TypeDefault, Destination: EgressDirect}})
+	})
+	if err := SetRoutes(Routes{
+		{Sources: []string{"direct.example"}, Destination: EgressDirect, MatchType: TypeDomain},
+		{Sources: []string{"blocked.example"}, Destination: EgressBlock, MatchType: TypeExact},
+		{Destination: EgressProxy, MatchType: TypeDefault},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	SetDefaultOutbound("tokyo")
+	SetOutboundMode(ModeDirect)
+	if got, ok := MatchDomainEgress("www.direct.example"); !ok || got != EgressDirect {
+		t.Fatalf("ModeDirect direct = %q %v", got, ok)
+	}
+	if got, ok := MatchDomainEgress("other.example"); !ok || got != EgressDirect {
+		t.Fatalf("ModeDirect proxy name = %q %v", got, ok)
+	}
+	if got, ok := MatchDomainEgress("blocked.example"); !ok || got != EgressBlock {
+		t.Fatalf("ModeDirect block = %q %v", got, ok)
+	}
+	SetOutboundMode(ModeGlobal)
+	if got, ok := MatchDomainEgress("www.direct.example"); !ok || got != Egress("tokyo") {
+		t.Fatalf("ModeGlobal direct name = %q %v", got, ok)
+	}
+	if got, ok := MatchDomainEgress("blocked.example"); !ok || got != EgressBlock {
+		t.Fatalf("ModeGlobal block = %q %v", got, ok)
+	}
+}

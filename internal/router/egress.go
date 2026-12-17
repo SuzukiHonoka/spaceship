@@ -25,6 +25,18 @@ const (
 	EgressBlackHole Egress = "blackhole"
 )
 
+// IsTunnel reports whether this egress carries traffic through a Spaceship
+// pool. Proxy and every named outbound or group do. Direct, forward, block,
+// and blackhole do not.
+func (e Egress) IsTunnel() bool {
+	switch e {
+	case EgressDirect, EgressForward, EgressBlock, EgressBlackHole, EgressUnknown:
+		return false
+	default:
+		return true
+	}
+}
+
 // SupportsUDP reports whether this egress can carry packet-oriented traffic.
 //
 // Determined statically because constructing an EgressProxy transport checks out
@@ -97,7 +109,22 @@ type proxyAdmitter interface {
 // the server does not admit before the target address; the caller dials with
 // GetTransport after answering its own client.
 func AdmitProxy(ctx context.Context) (transport.AdmittedSession, error) {
-	tr, err := EgressProxy.GetTransport()
+	return admitEgress(ctx, EgressProxy)
+}
+
+// AdmitIfSettled checks out the tunnel ip already selects when a recovered
+// name cannot choose a different egress. A nil session means the front end
+// should dial after it answers its own client.
+func AdmitIfSettled(ctx context.Context, ip string) (transport.AdmittedSession, error) {
+	egress, ok := tunnelToAdmit(ip)
+	if !ok {
+		return nil, nil
+	}
+	return admitEgress(ctx, egress)
+}
+
+func admitEgress(ctx context.Context, egress Egress) (transport.AdmittedSession, error) {
+	tr, err := egress.GetTransport()
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +135,7 @@ func AdmitProxy(ctx context.Context) (transport.AdmittedSession, error) {
 	}
 	session, err := admitter.Admit(ctx)
 	if errors.Is(err, rpcClient.ErrEarlyAdmitUnavailable) {
+		// Admit already released the pooled connection.
 		return nil, nil
 	}
 	return session, err
@@ -117,7 +145,7 @@ func AdmitProxy(ctx context.Context) (transport.AdmittedSession, error) {
 // tunnel, so a second connection is not taken from the pool. Any other egress
 // closes that session and dials on its own transport.
 func DialEgress(ctx context.Context, admitted transport.AdmittedSession, egress Egress, addr string, localAddr chan<- string, w io.Writer, r io.Reader) error {
-	if admitted != nil && egress == EgressProxy {
+	if admitted != nil && egress.IsTunnel() {
 		return admitted.Proxy(ctx, addr, localAddr, w, r)
 	}
 	utils.Close(admitted)
@@ -150,7 +178,7 @@ func (e Egress) GetTransport() (transport.Transport, error) {
 
 func dialNamed(egress Egress) (transport.Transport, error) {
 	name := string(egress)
-	leaf, first, isGroup, err := groupTarget(name)
+	leaf, failoverGroup, failoverMember, isGroup, err := groupTarget(name)
 	if err != nil {
 		return nil, err
 	}
@@ -159,11 +187,11 @@ func dialNamed(egress Egress) (transport.Transport, error) {
 		target = leaf
 	}
 	client, err := dialReady(target)
-	if err != nil && isGroup {
-		// Count the failure against the immediate member. One extra dial
+	if err != nil && failoverGroup != "" {
+		// Count the failure on the innermost failover group. One extra dial
 		// covers a threshold of 1, so a dead primary still completes.
-		next, switched := noteGroupDial(name, first, err)
-		if switched && next != first {
+		next, switched := noteGroupDial(failoverGroup, failoverMember, err)
+		if switched && next != failoverMember {
 			retry, rerr := resolveDialTag(next)
 			if rerr != nil {
 				return nil, rerr
@@ -174,8 +202,8 @@ func dialNamed(egress Egress) (transport.Transport, error) {
 		}
 		return nil, err
 	}
-	if isGroup {
-		noteGroupDial(name, first, nil)
+	if failoverGroup != "" {
+		noteGroupDial(failoverGroup, failoverMember, nil)
 	}
 	return client, err
 }

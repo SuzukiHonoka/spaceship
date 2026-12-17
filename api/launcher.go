@@ -13,6 +13,7 @@ import (
 	"github.com/SuzukiHonoka/spaceship/v2/internal/dns"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/http"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/redirect"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/socks"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
@@ -139,8 +140,10 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		}
 	}
 
-	// destroy any left connections
+	// destroy any left connections. Stop probes before the pools: a tick
+	// in flight can still finish, but the next one must not outlive Stop.
 	defer client.Destroy()
+	defer router.SetOutboundGroups(nil)
 
 	// initialize pool. Legacy server_addr stays the "proxy" tag and keeps
 	// reading SetUUID on each RPC. Named outbounds capture the uuid from

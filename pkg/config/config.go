@@ -72,6 +72,22 @@ const (
 	maxPoolConnBytesMiB   = int64(1<<63-1) / (1024 * 1024)
 )
 
+func validatePoolLimits(prefix string, p *client.Pool) error {
+	if p == nil {
+		return nil
+	}
+	if p.MaxConnAge < 0 || int64(p.MaxConnAge) > maxIdleTimeoutSeconds {
+		return fmt.Errorf("%smax_conn_age is out of range: %d", prefix, p.MaxConnAge)
+	}
+	if p.MaxConnBytesMiB < 0 || int64(p.MaxConnBytesMiB) > maxPoolConnBytesMiB {
+		return fmt.Errorf("%smax_conn_bytes_mib is out of range: %d", prefix, p.MaxConnBytesMiB)
+	}
+	if p.DrainTimeout < 0 || int64(p.DrainTimeout) > maxIdleTimeoutSeconds {
+		return fmt.Errorf("%sdrain_timeout is out of range: %d", prefix, p.DrainTimeout)
+	}
+	return nil
+}
+
 // Apply mutates process-wide policy. Serialize writers, including rollback.
 var applyMu sync.Mutex
 
@@ -207,6 +223,9 @@ func (c *MixedConfig) Apply() error {
 						return fmt.Errorf("outbound %q: %w", tag, err)
 					}
 				}
+				if err := validatePoolLimits(fmt.Sprintf("outbound %q pool.", tag), spec.Pool); err != nil {
+					return err
+				}
 			}
 			normalizedOutbounds = normalized
 		}
@@ -264,6 +283,23 @@ func (c *MixedConfig) Apply() error {
 				effectiveMux,
 				requiredMux,
 			)
+		}
+		if normalizedOutbounds != nil {
+			for tag, spec := range normalizedOutbounds.Outbounds {
+				if spec == nil {
+					continue
+				}
+				if spec.Mux == 0 {
+					spec.Mux = requiredMux
+					continue
+				}
+				if spec.Mux < requiredMux {
+					return fmt.Errorf(
+						"outbound %q mux %d is too small for tun capacity; need at least %d",
+						tag, spec.Mux, requiredMux,
+					)
+				}
+			}
 		}
 	}
 
@@ -469,14 +505,8 @@ func (c *MixedConfig) Apply() error {
 		if c.Role != RoleClient {
 			return errors.New("pool is only valid for the client role")
 		}
-		if c.Pool.MaxConnAge < 0 || int64(c.Pool.MaxConnAge) > maxIdleTimeoutSeconds {
-			return fmt.Errorf("pool.max_conn_age is out of range: %d", c.Pool.MaxConnAge)
-		}
-		if c.Pool.MaxConnBytesMiB < 0 || int64(c.Pool.MaxConnBytesMiB) > maxPoolConnBytesMiB {
-			return fmt.Errorf("pool.max_conn_bytes_mib is out of range: %d", c.Pool.MaxConnBytesMiB)
-		}
-		if c.Pool.DrainTimeout < 0 || int64(c.Pool.DrainTimeout) > maxIdleTimeoutSeconds {
-			return fmt.Errorf("pool.drain_timeout is out of range: %d", c.Pool.DrainTimeout)
+		if err := validatePoolLimits("pool.", c.Pool); err != nil {
+			return err
 		}
 		poolPolicy = rpcClient.PoolPolicy{
 			DisableDegradationDetection: c.Pool.DisableDegradationDetection,
@@ -510,7 +540,17 @@ func (c *MixedConfig) Apply() error {
 	routes := c.Routes
 	if len(routes) == 0 {
 		if c.Role == RoleClient {
-			routes = router.Routes{router.CloneRoute(router.RouteClientDefault)}
+			// A named-outbound config with no route list catches all traffic
+			// on default_outbound. Legacy configs still catch all on proxy.
+			if normalizedOutbounds != nil && normalizedOutbounds.DefaultOutbound != "" &&
+				normalizedOutbounds.DefaultOutbound != string(router.EgressProxy) {
+				routes = router.Routes{{
+					Destination: router.Egress(normalizedOutbounds.DefaultOutbound),
+					MatchType:   router.TypeDefault,
+				}}
+			} else {
+				routes = router.Routes{router.CloneRoute(router.RouteClientDefault)}
+			}
 		} else {
 			routes = router.Routes{router.CloneRoute(router.RouteServerDefault)}
 		}

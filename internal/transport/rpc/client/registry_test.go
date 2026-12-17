@@ -51,6 +51,13 @@ func TestInitOutboundsFailureKeepsPreviousRegistry(t *testing.T) {
 	if _, err := New(); err == nil || !strings.Contains(err.Error(), "not initialized") {
 		t.Fatalf("New without proxy = %v", err)
 	}
+	status := GetConnectionStatus()
+	if !strings.Contains(status, "primary") || !strings.Contains(status, "secondary") {
+		t.Fatalf("status = %q, want both named pools", status)
+	}
+	if _, _, _ = GetConnectionSummary(); GetDrainingCount() != 0 {
+		t.Fatalf("draining = %d", GetDrainingCount())
+	}
 	primaryClient, err := NewNamed("primary")
 	if err != nil {
 		t.Fatalf("NewNamed(primary) = %v", err)

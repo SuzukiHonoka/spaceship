@@ -54,12 +54,37 @@ func TestGroupTargetResolvesNestedMember(t *testing.T) {
 		{Tag: "child", Kind: "selector", Members: []string{"leaf"}},
 		{Tag: "parent", Kind: "failover", Members: []string{"child", "backup"}, FailThreshold: 1},
 	})
-	leaf, first, isGroup, err := groupTarget("parent")
-	if err != nil || !isGroup || first != "child" || leaf != "leaf" {
-		t.Fatalf("leaf=%q first=%q group=%v err=%v", leaf, first, isGroup, err)
+	leaf, failover, member, isGroup, err := groupTarget("parent")
+	if err != nil || !isGroup || failover != "parent" || member != "child" || leaf != "leaf" {
+		t.Fatalf("leaf=%q failover=%q member=%q group=%v err=%v", leaf, failover, member, isGroup, err)
 	}
-	if _, _, isGroup, err = groupTarget("backup"); err != nil || isGroup {
+	if _, _, _, isGroup, err = groupTarget("backup"); err != nil || isGroup {
 		t.Fatalf("outbound backup group=%v err=%v", isGroup, err)
+	}
+}
+
+func TestSelectorFailoverNotesInnerGroup(t *testing.T) {
+	t.Cleanup(func() { SetOutboundGroups(nil) })
+	SetOutboundGroups([]GroupSpec{
+		{Tag: "auto", Kind: "failover", Members: []string{"primary", "secondary"}, FailThreshold: 1},
+		{Tag: "pick", Kind: "selector", Members: []string{"auto"}},
+	})
+	if err := SelectMember("pick", "auto"); err != nil {
+		t.Fatal(err)
+	}
+	leaf, failover, member, isGroup, err := groupTarget("pick")
+	if err != nil || !isGroup || leaf != "primary" || failover != "auto" || member != "primary" {
+		t.Fatalf("leaf=%q failover=%q member=%q group=%v err=%v", leaf, failover, member, isGroup, err)
+	}
+	next, switched := noteGroupDial(failover, member, errors.New("down"))
+	if !switched || next != "secondary" {
+		t.Fatalf("inner failover next=%q switched=%v", next, switched)
+	}
+	if got, _ := GroupActive("auto"); got != "secondary" {
+		t.Fatalf("auto active=%q", got)
+	}
+	if got, _ := GroupActive("pick"); got != "auto" {
+		t.Fatalf("selector active=%q", got)
 	}
 }
 

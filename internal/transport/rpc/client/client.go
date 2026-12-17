@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,19 +67,19 @@ func SetUUID(uid string) {
 	uuidPtr.Store(&uid)
 }
 
-func getUUID() string {
-	if p := uuidPtr.Load(); p != nil {
-		return *p
-	}
-	return ""
-}
-
 func getQueue() *ConnQueue {
 	pool := lookupPool(ProxyPool)
 	if pool == nil {
 		return nil
 	}
 	return pool.queue
+}
+
+func getUUID() string {
+	if p := uuidPtr.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // newCredentialFactory parses the TLS/uTLS configuration and loads CA bundles
@@ -208,51 +209,77 @@ func Destroy() {
 	resetPacketSessionLegacy()
 }
 
-// GetConnectionStatus returns the current connection pool status
+// GetConnectionStatus returns the current connection pool status. One legacy
+// proxy pool keeps the historical text. Named pools are labeled by tag.
 func GetConnectionStatus() string {
-	q := getQueue()
-	if q == nil {
+	pools := snapshotPools()
+	if len(pools) == 0 {
 		return "Connection pool not initialized"
 	}
-	return q.GetConnectionStatus()
-}
-
-// GetConnectionSummary returns connection pool statistics
-func GetConnectionSummary() (total, active int, currentLoad uint32) {
-	q := getQueue()
-	if q == nil {
-		return 0, 0, 0
+	if len(pools) == 1 && pools[0].tag == ProxyPool {
+		return pools[0].queue.GetConnectionStatus()
 	}
-	return q.GetConnectionSummary()
+	parts := make([]string, len(pools))
+	for i, pool := range pools {
+		parts[i] = pool.tag + ": " + pool.queue.GetConnectionStatus()
+	}
+	return strings.Join(parts, "; ")
 }
 
-// LogConnectionStatus logs detailed connection status
+// GetConnectionSummary returns connection pool statistics across every named pool.
+func GetConnectionSummary() (total, active int, currentLoad uint32) {
+	for _, pool := range snapshotPools() {
+		n, busy, load := pool.queue.GetConnectionSummary()
+		total += n
+		active += busy
+		currentLoad += load
+	}
+	return total, active, currentLoad
+}
+
+// LogConnectionStatus logs detailed connection status for every pool.
 func LogConnectionStatus() {
-	q := getQueue()
-	if q == nil {
+	pools := snapshotPools()
+	if len(pools) == 0 {
 		log.Println("gRPC connection queue is not initialized")
 		return
 	}
-	q.LogConnectionStatus()
+	if len(pools) == 1 && pools[0].tag == ProxyPool {
+		pools[0].queue.LogConnectionStatus()
+		return
+	}
+	for _, pool := range pools {
+		log.Printf("gRPC pool %s:", pool.tag)
+		pool.queue.LogConnectionStatus()
+	}
 }
 
-// GetConnectionDetails returns individual connection information for web display
+// GetConnectionDetails returns individual connection information for web display.
+// Each row names the pool it belongs to.
 func GetConnectionDetails() []ConnectionDetail {
-	q := getQueue()
-	if q == nil {
+	pools := snapshotPools()
+	if len(pools) == 0 {
 		return nil
 	}
-	return q.GetConnectionDetails()
+	details := make([]ConnectionDetail, 0)
+	for _, pool := range pools {
+		part := pool.queue.GetConnectionDetails()
+		for i := range part {
+			part[i].Tag = pool.tag
+		}
+		details = append(details, part...)
+	}
+	return details
 }
 
 // GetDrainingCount returns the number of rotated connections still waiting for
-// in-flight streams to complete before closing.
+// in-flight streams to complete before closing, across every pool.
 func GetDrainingCount() int {
-	q := getQueue()
-	if q == nil {
-		return 0
+	n := 0
+	for _, pool := range snapshotPools() {
+		n += pool.queue.GetDrainingCount()
 	}
-	return q.GetDrainingCount()
+	return n
 }
 
 // Example usage and explanation of connection status display:

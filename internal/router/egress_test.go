@@ -141,6 +141,56 @@ func TestIPNeedsSniff(t *testing.T) {
 	}
 }
 
+func TestIPNeedsSniffHonorsNamedOutboundsAndMode(t *testing.T) {
+	t.Cleanup(func() {
+		SetOutboundMode(ModeRule)
+		SetDefaultOutbound("")
+		_ = SetRoutes(Routes{{MatchType: TypeDefault, Destination: EgressDirect}})
+	})
+	if err := SetRoutes(Routes{{MatchType: TypeDefault, Destination: Egress("tokyo")}}); err != nil {
+		t.Fatal(err)
+	}
+	if !IPNeedsSniff("8.8.8.8") {
+		t.Fatal("named outbound skipped sniff")
+	}
+	if !AdmitProxyFirst("8.8.8.8") {
+		t.Fatal("named outbound was not admitted as a tunnel")
+	}
+	egress, ok := tunnelToAdmit("8.8.8.8")
+	if !ok || egress != Egress("tokyo") {
+		t.Fatalf("tunnelToAdmit = %q %v", egress, ok)
+	}
+
+	SetOutboundMode(ModeDirect)
+	if err := SetRoutes(Routes{
+		{MatchType: TypeCIDR, Sources: []string{"::/0"}, Destination: EgressBlock},
+		{MatchType: TypeDefault, Destination: EgressProxy},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if IPNeedsSniff("8.8.8.8") || AdmitProxyFirst("8.8.8.8") {
+		t.Fatal("ModeDirect sniffed or admitted a public IP")
+	}
+	if IPNeedsSniff("2001:db8::1") || !IPBlockDecisive("2001:db8::1") {
+		t.Fatal("ModeDirect weakened the IPv6 block")
+	}
+
+	SetOutboundMode(ModeGlobal)
+	SetDefaultOutbound("tokyo")
+	if err := SetRoutes(Routes{{MatchType: TypeDefault, Destination: EgressDirect}}); err != nil {
+		t.Fatal(err)
+	}
+	if !IPNeedsSniff("8.8.8.8") || !AdmitProxyFirst("8.8.8.8") {
+		t.Fatal("ModeGlobal did not sniff a public direct IP")
+	}
+	if got, ok := tunnelToAdmit("8.8.8.8"); !ok || got != Egress("tokyo") {
+		t.Fatalf("ModeGlobal tunnel = %q %v", got, ok)
+	}
+	if IPNeedsSniff("192.168.1.5") || AdmitProxyFirst("192.168.1.5") {
+		t.Fatal("ModeGlobal sniffed LAN")
+	}
+}
+
 func TestAdmitProxyFirst(t *testing.T) {
 	tests := []struct {
 		name   string

@@ -330,14 +330,10 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			ServeProxyError(w, r.Host, fmt.Errorf("blocked"))
 			return
 		}
-		var admitted transport.AdmittedSession
-		if router.AdmitProxyFirst(host) {
-			var admitErr error
-			admitted, admitErr = router.AdmitProxy(s.ctx)
-			if admitErr != nil {
-				ServeProxyError(w, r.Host, admitErr)
-				return
-			}
+		admitted, admitErr := router.AdmitIfSettled(s.ctx, host)
+		if admitErr != nil {
+			ServeProxyError(w, r.Host, admitErr)
+			return
 		}
 		s.handleConnectIP(w, r, host, admitted)
 		return

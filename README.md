@@ -484,9 +484,14 @@ configs keep using that pool. Additional endpoints live under `outbounds`.
 back to the higher-priority member only after repeated successes), or `urltest`
 (lowest RTT, ignoring gaps inside `tolerance_ms`, default 30). Tags `direct`,
 `block`, `blackhole`, and `forward` are reserved. A route `dst` must name one
-of those, `proxy`, or a declared tag. `default_outbound` is what global mode
-uses. Rule mode is the default. Global mode still sends LAN and blocked
-addresses direct or blocked, and direct mode still refuses a blocked address.
+of those or a declared tag. `proxy` is a valid destination only when
+`server_addr` or an outbound named `proxy` exists. With no route list, the
+catch-all is `default_outbound` when outbounds are set, and `proxy` otherwise.
+Tunnel DNS (`listen_dns`, `tun.dns_hijack`, and the tunnel side of `dns_split`)
+uses that same default, including failover. Rule mode is the default. Global
+and direct mode also apply to split DNS and to TUN/REDIRECT sniffing. Global
+mode still sends LAN and blocked addresses direct or blocked, and direct mode
+still refuses a blocked address.
 
 ```json
 "outbounds": {

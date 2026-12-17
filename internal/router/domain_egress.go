@@ -16,7 +16,7 @@ func MatchDomainEgress(fqdn string) (Egress, bool) {
 			continue
 		}
 		if route.Match(key) {
-			return route.Destination, true
+			return routesCache.applyMode(route.Destination, ""), true
 		}
 	}
 	return "", false
