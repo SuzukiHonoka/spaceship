@@ -476,6 +476,28 @@ SPACESHIP_TUN_INTEGRATION=1 \
 go test -count=1 -run '^TestKernelTUNIntegration$' ./internal/tun
 ```
 
+## Named Outbounds
+
+`server_addr` and `uuid` are still the outbound tagged `proxy`, and existing
+configs keep using that pool. Additional endpoints live under `outbounds`.
+`outbound_groups` can `selector` (manual), `failover` (ordered, with a probe
+back to the higher-priority member only after repeated successes), or `urltest`
+(lowest RTT, ignoring gaps inside `tolerance_ms`, default 30). Tags `direct`,
+`block`, `blackhole`, and `forward` are reserved. A route `dst` must name one
+of those, `proxy`, or a declared tag. `default_outbound` is what global mode
+uses. Rule mode is the default. Global mode still sends LAN and blocked
+addresses direct or blocked, and direct mode still refuses a blocked address.
+
+```json
+"outbounds": {
+  "tokyo": {"server_addr": "203.0.113.10:443", "uuid": "00000000-0000-0000-0000-000000000001", "tls": true}
+},
+"outbound_groups": {
+  "auto": {"type": "failover", "members": ["proxy", "tokyo"], "fail_threshold": 3, "probe_interval_seconds": 60}
+},
+"default_outbound": "auto"
+```
+
 ## Split DNS
 
 `dns_split` is off unless `"enabled": true`. While it is off, `listen_dns` and

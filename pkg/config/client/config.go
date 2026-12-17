@@ -43,6 +43,14 @@ type Client struct {
 	// DNSSplit routes DNS by domain rules. Nil or enabled false keeps every
 	// query on the tunnel resolver.
 	DNSSplit *DNSSplit `json:"dns_split,omitempty"`
+	// Outbounds are named tunnel endpoints. The legacy server_addr and uuid
+	// remain the outbound tagged "proxy".
+	Outbounds map[string]*Outbound `json:"outbounds,omitempty"`
+	// OutboundGroups select or fail over among outbound tags.
+	OutboundGroups map[string]*OutboundGroup `json:"outbound_groups,omitempty"`
+	// DefaultOutbound is the tag ModeGlobal uses. Empty keeps "proxy" when
+	// that tag exists.
+	DefaultOutbound string `json:"default_outbound,omitempty"`
 }
 
 // Pool configures client gRPC connection health monitoring and graceful

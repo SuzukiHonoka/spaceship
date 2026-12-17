@@ -104,9 +104,20 @@ func (l *Launcher) launchServer(ctx context.Context, cfg *config.MixedConfig) er
 func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) error {
 	log.Println("client starting")
 
-	// check uuid format
-	if _, err := uuid.Parse(cfg.UUID); err != nil {
-		return err
+	// Legacy server_addr still requires a top-level uuid. A config that only
+	// names outbounds carries a uuid on each outbound instead.
+	if cfg.UUID != "" || cfg.ServerAddr != "" || len(cfg.Outbounds) == 0 {
+		if _, err := uuid.Parse(cfg.UUID); err != nil {
+			return err
+		}
+	}
+	for tag, spec := range cfg.Outbounds {
+		if spec == nil {
+			continue
+		}
+		if _, err := uuid.Parse(spec.UUID); err != nil {
+			return fmt.Errorf("outbound %q: %w", tag, err)
+		}
 	}
 	if cfg.ListenRedirect != "" && !redirect.Supported() {
 		return redirect.ErrUnsupported
@@ -131,8 +142,51 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 	// destroy any left connections
 	defer client.Destroy()
 
-	// initialize pool
-	if err := client.Init(cfg.ServerAddr, cfg.Host, cfg.EnableTLS, cfg.Mux, cfg.CAs, cfg.TLSFingerprint); err != nil {
+	// initialize pool. Legacy server_addr stays the "proxy" tag and keeps
+	// reading SetUUID on each RPC. Named outbounds capture the uuid from
+	// this config. Destroy closes every pool.
+	if len(cfg.Outbounds) > 0 {
+		specs := make(map[string]client.OutboundSpec, len(cfg.Outbounds)+1)
+		if cfg.ServerAddr != "" {
+			specs[client.ProxyPool] = client.OutboundSpec{
+				ServerAddr:     cfg.ServerAddr,
+				Host:           cfg.Host,
+				UUID:           cfg.UUID,
+				TLS:            cfg.EnableTLS,
+				TLSFingerprint: cfg.TLSFingerprint,
+				Mux:            cfg.Mux,
+				CAs:            cfg.CAs,
+				Policy:         client.GetPoolPolicy(),
+			}
+		}
+		for tag, spec := range cfg.Outbounds {
+			if spec == nil {
+				continue
+			}
+			policy := client.GetPoolPolicy()
+			if spec.Pool != nil {
+				policy = client.PoolPolicy{
+					DisableDegradationDetection: spec.Pool.DisableDegradationDetection,
+					MaxConnAge:                  time.Duration(spec.Pool.MaxConnAge) * time.Second,
+					MaxConnBytes:                uint64(spec.Pool.MaxConnBytesMiB) * 1024 * 1024,
+					DrainTimeout:                time.Duration(spec.Pool.DrainTimeout) * time.Second,
+				}
+			}
+			specs[tag] = client.OutboundSpec{
+				ServerAddr:     spec.ServerAddr,
+				Host:           spec.Host,
+				UUID:           spec.UUID,
+				TLS:            spec.EnableTLS,
+				TLSFingerprint: spec.TLSFingerprint,
+				Mux:            spec.Mux,
+				CAs:            cfg.CAs,
+				Policy:         policy,
+			}
+		}
+		if err := client.InitOutbounds(specs); err != nil {
+			return fmt.Errorf("init client failed: %w", err)
+		}
+	} else if err := client.Init(cfg.ServerAddr, cfg.Host, cfg.EnableTLS, cfg.Mux, cfg.CAs, cfg.TLSFingerprint); err != nil {
 		return fmt.Errorf("init client failed: %w", err)
 	}
 

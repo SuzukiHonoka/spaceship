@@ -22,7 +22,6 @@ import (
 	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
 	"github.com/miekg/dns"
 	utls "github.com/refraction-networking/utls"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -32,7 +31,6 @@ const TransportName = "rpc"
 var (
 	clientMu   sync.Mutex
 	uuidPtr    atomic.Pointer[string]
-	queuePtr   atomic.Pointer[ConnQueue]
 	poolPolicy atomic.Pointer[PoolPolicy]
 )
 
@@ -76,7 +74,11 @@ func getUUID() string {
 }
 
 func getQueue() *ConnQueue {
-	return queuePtr.Load()
+	pool := lookupPool(ProxyPool)
+	if pool == nil {
+		return nil
+	}
+	return pool.queue
 }
 
 // newCredentialFactory parses the TLS/uTLS configuration and loads CA bundles
@@ -180,44 +182,28 @@ func Init(server, hostName string, tls bool, mux uint8, cas []string, tlsFingerp
 	if len(tlsFingerprint) > 0 {
 		fp = tlsFingerprint[0]
 	}
-	credsFactory, err := newCredentialFactory(tls, hostName, fp, cas...)
+	// Legacy server_addr and uuid are the pool tagged "proxy". SetUUID still
+	// supplies that pool's identity on each RPC.
+	pool, err := openPool(ProxyPool, OutboundSpec{
+		ServerAddr:     server,
+		Host:           hostName,
+		TLS:            tls,
+		TLSFingerprint: fp,
+		Mux:            mux,
+		CAs:            cas,
+		Policy:         GetPoolPolicy(),
+	})
 	if err != nil {
-		return fmt.Errorf("setup grpc credential failed: %w", err)
-	}
-
-	idleTimeout := transport.GetIdleTimeout()
-	params := NewParams(server, append(rpc.DialOptions(),
-		grpc.WithIdleTimeout(idleTimeout),
-		grpc.WithUnaryInterceptor(rpc.UnaryClientAuthInterceptor(getUUID)),
-		grpc.WithStreamInterceptor(rpc.StreamClientAuthInterceptor(getUUID)),
-	)...)
-	params.Dialer = rpc.DialContext
-	params.CredentialsFactory = credsFactory
-	params.IdleTimeout = idleTimeout
-	params.Policy = GetPoolPolicy()
-	q := NewConnQueue(int(mux), params)
-	if err := q.Init(); err != nil {
 		return err
 	}
-
-	clientMu.Lock()
-	old := queuePtr.Swap(q)
-	clientMu.Unlock()
-	if old != nil {
-		old.Destroy()
-	}
+	swapRegistry(map[string]*OutboundPool{ProxyPool: pool})
 	resetEarlyAdmitLegacy()
 	resetPacketSessionLegacy()
 	return nil
 }
 
 func Destroy() {
-	clientMu.Lock()
-	q := queuePtr.Swap(nil)
-	clientMu.Unlock()
-	if q != nil {
-		q.Destroy()
-	}
+	swapRegistry(nil)
 	resetEarlyAdmitLegacy()
 	resetPacketSessionLegacy()
 }
@@ -284,15 +270,7 @@ func (c *Client) Dial(_, _ string) (net.Conn, error) {
 }
 
 func New() (*Client, error) {
-	q := getQueue()
-	if q == nil {
-		return nil, fmt.Errorf("connection pool not initialized")
-	}
-	conn, doneFunc, err := q.GetConn()
-	if err != nil {
-		return nil, err
-	}
-	return &Client{ProxyClient: conn.proxyClient(), DoneFunc: doneFunc, wrapper: conn}, nil
+	return NewNamed(ProxyPool)
 }
 
 func (c *Client) String() string {

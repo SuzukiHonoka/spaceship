@@ -39,6 +39,7 @@ func (r Routes) findEgress(cacheKey, errKey string, match func(*Route) bool) (Eg
 	if err != nil {
 		return "", err
 	}
+	egress = r.applyMode(egress, cacheKey)
 	table.Set(cacheKey, egress)
 	return egress, nil
 }
@@ -88,6 +89,7 @@ func (r Routes) observedEgress(cacheKey, ipKey, nameKey string) (Egress, error) 
 	if egress == EgressDirect && r.addressBlocked(ipKey) {
 		egress = EgressBlock
 	}
+	egress = r.applyMode(egress, ipKey)
 	table.Set(cacheKey, egress)
 	return egress, nil
 }

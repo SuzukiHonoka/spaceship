@@ -171,6 +171,7 @@ func (c *MixedConfig) Apply() error {
 		normalizedDNSSplit = normalized
 	}
 	var normalizedFallback *server.Fallback
+	var normalizedOutbounds *client.NormalizedOutbounds
 	if c.Fallback != nil {
 		if c.Role != RoleServer {
 			return errors.New("fallback is only valid for the server role")
@@ -183,6 +184,32 @@ func (c *MixedConfig) Apply() error {
 			return err
 		}
 		normalizedFallback = normalized
+	}
+	if c.Role != RoleClient && (len(c.Outbounds) > 0 || len(c.OutboundGroups) > 0 || c.DefaultOutbound != "") {
+		return errors.New("outbounds are only valid for the client role")
+	}
+	if c.Role == RoleClient {
+		destinations := make([]string, 0, len(c.Routes))
+		for _, route := range c.Routes {
+			if route == nil {
+				continue
+			}
+			destinations = append(destinations, string(route.Destination))
+		}
+		normalized, err := client.NormalizeOutbounds(c.Outbounds, c.OutboundGroups, c.DefaultOutbound, c.ServerAddr, destinations)
+		if err != nil {
+			return err
+		}
+		if normalized != nil {
+			for tag, spec := range normalized.Outbounds {
+				if spec.TLSFingerprint != "" {
+					if err := rpcClient.ValidateTLSFingerprint(spec.TLSFingerprint); err != nil {
+						return fmt.Errorf("outbound %q: %w", tag, err)
+					}
+				}
+			}
+			normalizedOutbounds = normalized
+		}
 	}
 
 	var normalizedDNSExchange *server.DNSExchange
@@ -423,11 +450,10 @@ func (c *MixedConfig) Apply() error {
 			MaxNATEntriesPerClient:   c.UDP.MaxNATEntriesPerClient,
 		}
 	}
-	// client uuid
-	if c.Role == RoleClient {
-		if c.UUID == "" {
-			return errors.New("client uuid empty")
-		}
+	// client uuid. A config that only names outbounds carries the uuid on each
+	// outbound. Legacy server_addr still requires the top-level uuid.
+	if c.Role == RoleClient && c.UUID == "" && (c.ServerAddr != "" || normalizedOutbounds == nil) {
+		return errors.New("client uuid empty")
 	}
 	if c.TLSFingerprint != "" {
 		if c.Role != RoleClient {
@@ -497,6 +523,24 @@ func (c *MixedConfig) Apply() error {
 	if err := router.SetRoutes(routes); err != nil {
 		return err
 	}
+	if normalizedOutbounds != nil {
+		specs := make([]router.GroupSpec, 0, len(normalizedOutbounds.Groups))
+		for tag, group := range normalizedOutbounds.Groups {
+			specs = append(specs, router.GroupSpec{
+				Tag:           tag,
+				Kind:          group.Type,
+				Members:       group.Members,
+				ProbeInterval: time.Duration(group.ProbeIntervalSeconds) * time.Second,
+				FailThreshold: group.FailThreshold,
+				Tolerance:     time.Duration(group.ToleranceMS) * time.Millisecond,
+			})
+		}
+		router.SetOutboundGroups(specs)
+		router.SetDefaultOutbound(normalizedOutbounds.DefaultOutbound)
+	} else if c.Role == RoleClient {
+		router.SetOutboundGroups(nil)
+		router.SetDefaultOutbound("")
+	}
 
 	// No fallible preparation remains. Rejected configurations must not change
 	// UDP admission, the RPC identity/service, or transport buffer settings.
@@ -555,6 +599,11 @@ func (c *MixedConfig) Apply() error {
 	}
 	if normalizedFallback != nil {
 		c.Fallback = normalizedFallback
+	}
+	if normalizedOutbounds != nil {
+		c.Outbounds = normalizedOutbounds.Outbounds
+		c.OutboundGroups = normalizedOutbounds.Groups
+		c.DefaultOutbound = normalizedOutbounds.DefaultOutbound
 	}
 	networkPolicyCommitted = true
 	return nil

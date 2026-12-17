@@ -35,8 +35,11 @@ func (e Egress) SupportsUDP() bool {
 	switch e {
 	case EgressDirect, EgressProxy:
 		return true
-	default:
+	case EgressBlock, EgressBlackHole, EgressForward, EgressUnknown:
 		return false
+	default:
+		// Named outbounds and groups are tunnel pools, which carry UDP.
+		return true
 	}
 }
 
@@ -140,6 +143,53 @@ func (e Egress) GetTransport() (transport.Transport, error) {
 		return blackhole.New(), nil
 	case EgressBlock:
 		return nil, transport.ErrBlocked
+	default:
+		return dialNamed(e)
 	}
-	return nil, fmt.Errorf("desired transport [%s] not implemented", e)
+}
+
+func dialNamed(egress Egress) (transport.Transport, error) {
+	name := string(egress)
+	leaf, first, isGroup, err := groupTarget(name)
+	if err != nil {
+		return nil, err
+	}
+	target := name
+	if isGroup {
+		target = leaf
+	}
+	client, err := dialReady(target)
+	if err != nil && isGroup {
+		// Count the failure against the immediate member. One extra dial
+		// covers a threshold of 1, so a dead primary still completes.
+		next, switched := noteGroupDial(name, first, err)
+		if switched && next != first {
+			retry, rerr := resolveDialTag(next)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if retry != target {
+				return dialReady(retry)
+			}
+		}
+		return nil, err
+	}
+	if isGroup {
+		noteGroupDial(name, first, nil)
+	}
+	return client, err
+}
+
+// dialReady checks a pool out and waits until the transport is ready. A
+// refused server is an error the failover group can count.
+func dialReady(tag string) (transport.Transport, error) {
+	client, err := rpcClient.NewNamed(tag)
+	if err != nil {
+		return nil, err
+	}
+	if err := rpcClient.EnsureReady(client); err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	return client, nil
 }
