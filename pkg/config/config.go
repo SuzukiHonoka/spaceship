@@ -169,6 +169,19 @@ func (c *MixedConfig) Apply() error {
 		}
 		c.DNSSplit = normalized
 	}
+	if c.Fallback != nil {
+		if c.Role != RoleServer {
+			return errors.New("fallback is only valid for the server role")
+		}
+		if c.SSL == nil {
+			return errors.New("fallback requires ssl")
+		}
+		normalized, err := server.NormalizeFallback(c.Fallback)
+		if err != nil {
+			return err
+		}
+		c.Fallback = normalized
+	}
 
 	var normalizedDNSExchange *server.DNSExchange
 	if c.DNSExchange != nil {

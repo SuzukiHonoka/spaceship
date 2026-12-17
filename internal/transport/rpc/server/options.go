@@ -9,6 +9,7 @@ import (
 type serverOptions struct {
 	dnsExchange   config.DNSExchange
 	proxySessions config.ProxySessions
+	fallback      *config.Fallback
 }
 
 // Option customizes an RPC server while preserving source compatibility for
@@ -23,6 +24,19 @@ func WithDNSExchangeLimits(raw *config.DNSExchange) Option {
 			return err
 		}
 		options.dnsExchange = normalized
+		return nil
+	}
+}
+
+// WithFallback installs the active-probe decoy. The server must also be given
+// a certificate. Nil leaves the native grpc.Serve path unchanged.
+func WithFallback(raw *config.Fallback) Option {
+	return func(options *serverOptions) error {
+		normalized, err := config.NormalizeFallback(raw)
+		if err != nil {
+			return err
+		}
+		options.fallback = normalized
 		return nil
 	}
 }

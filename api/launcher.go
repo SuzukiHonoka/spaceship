@@ -63,13 +63,19 @@ func (l *Launcher) launchServer(ctx context.Context, cfg *config.MixedConfig) er
 	errGroup, ctx := errgroup.WithContext(ctx)
 
 	// create server
+	serverOptions := []server.Option{
+		server.WithDNSExchangeLimits(cfg.DNSExchange),
+		server.WithProxySessionLimits(cfg.ProxySessions),
+	}
+	if cfg.Fallback != nil {
+		serverOptions = append(serverOptions, server.WithFallback(cfg.Fallback))
+	}
 	s, err := server.NewServer(
 		ctx,
 		cfg.Users,
 		cfg.SSL,
 		cfg.DNS,
-		server.WithDNSExchangeLimits(cfg.DNSExchange),
-		server.WithProxySessionLimits(cfg.ProxySessions),
+		serverOptions...,
 	)
 	if err != nil {
 		return fmt.Errorf("create server failed: %w", err)

@@ -607,7 +607,14 @@ Note that `proxy` is the current proto source package name
 Spaceship speaks gRPC. Without `ssl`, the server uses insecure credentials
 (`h2c`) and should sit behind a TLS reverse proxy such as the Nginx snippet
 above. With `ssl.cert` and `ssl.key`, the server terminates TLS 1.3 itself
-(`h2`) and can be reached directly. Clients set `"tls": true` and may select a
+(`h2`) and can be reached directly. Optional `fallback` keeps that certificate
+but advertises `h2` and `http/1.1`. Ordinary HTTP, and gRPC requests that do
+not present a configured user id, are reverse-proxied to `fallback.addr`
+(a local decoy) with no `grpc-status` header. A request that does present one
+is still Spaceship gRPC. Leave `fallback` unset to keep `grpc.Server.Serve`,
+which is the path measured in the benchmarks below. The decoy path uses
+`ServeHTTP` after one TLS handshake, so it is the one to use when a probe
+must see a normal site, not when the goal is the native throughput number. Clients set `"tls": true` and may select a
 uTLS ClientHello with `tls_fingerprint`: `chrome` (default when TLS is on and
 the field is omitted), `firefox`, `safari`, `edge`, `ios`, `randomized`, or
 `none` / `golang` for Go's standard `crypto/tls`.

@@ -33,6 +33,11 @@ type Server struct {
 	dnsAdmission          *dnsAdmission
 	proxyAdmission        *admission
 	proxyHandshakeTimeout time.Duration
+	// outerTLS is set only when a fallback decoy is configured. Native mode
+	// leaves it nil and lets grpc terminate TLS itself.
+	outerTLS  *tls.Config
+	fallback  *config.Fallback
+	matchUser func(string) bool
 }
 
 func buildTLSConfig(certFile, keyFile string) (*tls.Config, error) {
@@ -86,8 +91,21 @@ func NewServer(
 	// create server and register
 	var transportOption grpc.ServerOption
 
-	// apply tls if set
-	if ssl != nil {
+	// apply tls if set. A fallback terminates TLS before grpc so the grpc
+	// server itself stays on cleartext h2 and the native Serve path is not
+	// used.
+	var outerTLS *tls.Config
+	if serverOptions.fallback != nil && ssl == nil {
+		return nil, errors.New("fallback requires ssl")
+	}
+	if ssl != nil && serverOptions.fallback != nil {
+		outerTLS, err = buildFallbackTLSConfig(ssl.PublicKey, ssl.PrivateKey, serverOptions.fallback.MinVersion())
+		if err != nil {
+			return nil, fmt.Errorf("setup tls: %w", err)
+		}
+		log.Println("using secure grpc behind tls fallback demux")
+		transportOption = grpc.Creds(insecure.NewCredentials())
+	} else if ssl != nil {
 		tlsConfig, err := buildTLSConfig(ssl.PublicKey, ssl.PrivateKey)
 		if err != nil {
 			return nil, fmt.Errorf("setup tls: %w", err)
@@ -121,6 +139,9 @@ func NewServer(
 		proxyHandshakeTimeout: time.Duration(
 			serverOptions.proxySessions.HandshakeTimeoutSeconds,
 		) * time.Second,
+		outerTLS:  outerTLS,
+		fallback:  serverOptions.fallback,
+		matchUser: matchMap.Match,
 	}
 
 	// Use dynamic proxy server registration for configurable service names
@@ -147,6 +168,9 @@ func (s *Server) serve(listener net.Listener) error {
 	trackedListener, ok := listener.(*connectionTrackingListener)
 	if !ok {
 		trackedListener = newConnectionTrackingListener(listener)
+	}
+	if s.outerTLS != nil {
+		return s.serveDemux(trackedListener)
 	}
 	defer utils.Close(trackedListener)
 	log.Printf("rpc: listening at %s", trackedListener.Addr())

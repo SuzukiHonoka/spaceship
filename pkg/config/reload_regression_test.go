@@ -106,6 +106,46 @@ func TestDNSSplitNormalizesDirectServer(t *testing.T) {
 	}
 }
 
+func TestRejectedFallbackPreservesPolicy(t *testing.T) {
+	buffer, service := transport.GetBufferSize(), rpc.GetServiceName()
+	for _, body := range []string{
+		`{"role":"server","log":"skip","users":[{"uuid":"u"}],"buffer":128,"path":"rejected-service","fallback":{"addr":"127.0.0.1:8080"}}`,
+		`{"role":"server","log":"skip","users":[{"uuid":"u"}],"ssl":{"cert":"c","key":"k"},"buffer":128,"path":"rejected-service","fallback":{"addr":"not-an-addr"}}`,
+		`{"role":"client","log":"skip","uuid":"valid","buffer":128,"path":"rejected-service","ssl":{"cert":"c","key":"k"},"fallback":{"addr":"127.0.0.1:8080"}}`,
+	} {
+		cfg, err := NewFromString(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.Apply(); err == nil {
+			t.Fatalf("invalid fallback accepted: %s", body)
+		}
+		if transport.GetBufferSize() != buffer || rpc.GetServiceName() != service {
+			t.Fatal("failed Apply changed buffer or RPC policy")
+		}
+	}
+}
+
+func TestFallbackNormalizesDefaults(t *testing.T) {
+	cfg, err := NewFromString(`{
+		"role":"server",
+		"log":"skip",
+		"users":[{"uuid":"u"}],
+		"ssl":{"cert":"c.pem","key":"k.pem"},
+		"fallback":{"addr":"127.0.0.1:8080"}
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Fallback.Addr != "127.0.0.1:8080" || cfg.Fallback.MinTLSVersion != "1.2" ||
+		cfg.Fallback.DialTimeoutSeconds != 5 || cfg.Fallback.MaxConcurrent != 512 {
+		t.Fatalf("fallback = %+v", cfg.Fallback)
+	}
+}
+
 func TestApplyValidatesSOCKSLimits(t *testing.T) {
 	for _, settings := range []string{`"max_connections":-1`, `"max_connections":65537`, `"handshake_timeout":-1`} {
 		cfg, err := NewFromString(`{"role":"client","uuid":"valid","socks":{` + settings + `}}`)

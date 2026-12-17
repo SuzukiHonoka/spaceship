@@ -10,4 +10,7 @@ type Server struct {
 	Forward       string         `json:"forward,omitempty"` // extra forward-proxy
 	DNSExchange   *DNSExchange   `json:"dns_exchange,omitempty"`
 	ProxySessions *ProxySessions `json:"proxy_sessions,omitempty"`
+	// Fallback is an optional decoy for active probes. It requires ssl.
+	// Leave it unset to keep the native grpc.Serve path.
+	Fallback *Fallback `json:"fallback,omitempty"`
 }
