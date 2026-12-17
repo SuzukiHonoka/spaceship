@@ -87,6 +87,20 @@ type TUN struct {
 	// DNSHijack intercepts classic DNS on TCP and UDP destination port 53
 	// (and any configured hijack addresses).
 	DNSHijack *DNSHijack `json:"dns_hijack,omitempty"`
+	// FakeIP, when enabled, answers eligible hijacked A/AAAA queries with
+	// addresses from a bounded virtual pool so non-sniffable flows can still
+	// be routed by domain. It is off unless enabled is true.
+	FakeIP *FakeIP `json:"fake_ip,omitempty"`
+}
+
+// FakeIP is the optional virtual-address pool for TUN DNS hijack.
+type FakeIP struct {
+	Enabled     bool     `json:"enabled,omitempty"`
+	Inet4Range  string   `json:"inet4_range,omitempty"`
+	Inet6Range  string   `json:"inet6_range,omitempty"`
+	MaxEntries  int      `json:"max_entries,omitempty"`
+	TTLSeconds  int      `json:"ttl_seconds,omitempty"`
+	SkipDomains []string `json:"skip_domains,omitempty"`
 }
 
 type DNSHijack struct {

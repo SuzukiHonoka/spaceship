@@ -83,8 +83,12 @@ func (l *Launcher) ServeTUN(raw *client.TUN) error {
 	if err != nil {
 		return err
 	}
-	if split != nil {
-		service.SetExchanger(split)
+	l.tunMu.Lock()
+	hosts := append([]string(nil), l.fakeHosts...)
+	l.tunMu.Unlock()
+	if err := installFakeIP(service, cfg, split, split != nil, hosts); err != nil {
+		_ = service.Close()
+		return err
 	}
 
 	l.tunMu.Lock()

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,6 +88,12 @@ func (s *Service) handleGeneralUDPPacket(id stack.TransportEndpointID, pkt *stac
 	if err != nil {
 		return false
 	}
+	if s.staleFakeIP(destination.Addr()) {
+		return false
+	}
+	if domain, ok := s.lookupFakeIP(destination.Addr()); ok {
+		return s.handleFakeIPUDP(id, pkt, destination, domain)
+	}
 
 	if s.udpNAT != nil && s.cfg.UDPMapping != UDPMappingAPD {
 		payload := pkt.Data().AsRange().ToSlice()
@@ -106,7 +113,8 @@ func (s *Service) handleGeneralUDPPacket(id stack.TransportEndpointID, pkt *stac
 		if routeErr != nil {
 			return false
 		}
-		if handled, ok := s.udpNAT.handlePacket(id, pkt, destination, route, route.String(), flow, name); handled {
+		fixed, useFixed := s.fakePacketTarget(route, destination)
+		if handled, ok := s.udpNAT.handlePacket(id, pkt, destination, route, route.String(), flow, name, fixed, useFixed); handled {
 			return ok
 		}
 		// The route has no PacketSessionDialer, or its egress is in legacy
@@ -119,6 +127,38 @@ func (s *Service) handleGeneralUDPPacket(id stack.TransportEndpointID, pkt *stac
 	route, _, err := s.resolveUDPRoute(destination, pkt.Data().AsRange().ToSlice(), "", false)
 	if err != nil {
 		return false
+	}
+	return s.handleLegacyUDPPacket(id, pkt, route)
+}
+
+func (s *Service) handleFakeIPUDP(id stack.TransportEndpointID, pkt *stack.PacketBuffer, destination netip.AddrPort, domain string) bool {
+	s.hooksMu.RLock()
+	custom := s.customRoute
+	s.hooksMu.RUnlock()
+	var (
+		route transport.Transport
+		err   error
+	)
+	if custom {
+		route, err = s.routeUDP(domain)
+	} else {
+		route, err = router.GetRoute(domain)
+	}
+	if err != nil {
+		return false
+	}
+	fixed, ok := s.fakePacketTarget(route, destination)
+	if !ok {
+		utils.Close(route)
+		return false
+	}
+	if s.udpNAT != nil && s.cfg.UDPMapping != UDPMappingAPD {
+		flow, validFlow := newUDPNATFlowKey(id, destination)
+		if validFlow {
+			if handled, accepted := s.udpNAT.handlePacket(id, pkt, destination, route, route.String(), flow, domain, fixed, true); handled {
+				return accepted
+			}
+		}
 	}
 	return s.handleLegacyUDPPacket(id, pkt, route)
 }
@@ -432,7 +472,15 @@ func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.Transpo
 	if destination.Addr().Is6() {
 		network = "udp6"
 	}
-	packet, target, err := dialUDPPacket(session.ctx, route, network, destination.String())
+	dialTarget := destination.String()
+	if domain, ok := s.lookupFakeIP(destination.Addr()); ok {
+		host, herr := fakeDialHost(session.ctx, route, destination.Addr(), domain)
+		if herr != nil {
+			return herr
+		}
+		dialTarget = net.JoinHostPort(host, strconv.Itoa(int(destination.Port())))
+	}
+	packet, target, err := dialUDPPacket(session.ctx, route, network, dialTarget)
 	if err != nil {
 		return fmt.Errorf("route %s: %w", destination, err)
 	}

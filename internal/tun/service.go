@@ -62,6 +62,7 @@ type Service struct {
 	// recovered host.
 	customRoute bool
 	exchanger   spaceshipDNS.WireExchanger
+	fakeIP      fakeIPTable
 
 	linkErrors chan error
 
@@ -552,6 +553,32 @@ func (s *Service) setExchanger(exchanger spaceshipDNS.WireExchanger) {
 
 // SetExchanger installs the resolver used for hijacked DNS. A nil value keeps
 // the tunnel exchanger New installed. Call it before Run.
+// fakeIPTable is the virtual pool DNS hijack fills and packet paths reverse.
+type fakeIPTable interface {
+	Lookup(netip.Addr) (string, bool)
+	Contains(netip.Addr) bool
+}
+
+// SetFakeIP installs the pool used to recover a domain from a virtual address.
+// A miss inside the pool is rejected and is never dialed.
+func (s *Service) SetFakeIP(table fakeIPTable) {
+	if s == nil {
+		return
+	}
+	s.hooksMu.Lock()
+	s.fakeIP = table
+	s.hooksMu.Unlock()
+}
+
+func (s *Service) fakeTable() fakeIPTable {
+	if s == nil {
+		return nil
+	}
+	s.hooksMu.RLock()
+	defer s.hooksMu.RUnlock()
+	return s.fakeIP
+}
+
 func (s *Service) SetExchanger(exchanger spaceshipDNS.WireExchanger) {
 	if exchanger == nil {
 		return

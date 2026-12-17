@@ -483,7 +483,7 @@ func TestUDPNATManager_CachesEvictionAndADMode(t *testing.T) {
 	if _, ok := nilMgr.lookupFlow(udpNATFlowKey{}); ok {
 		t.Fatal("nilMgr.lookupFlow should return false")
 	}
-	if handled, ok := nilMgr.handlePacket(stack.TransportEndpointID{}, nil, netip.AddrPort{}, nil, "", udpNATFlowKey{}, ""); handled || ok {
+	if handled, ok := nilMgr.handlePacket(stack.TransportEndpointID{}, nil, netip.AddrPort{}, nil, "", udpNATFlowKey{}, "", transport.PacketTarget{}, false); handled || ok {
 		t.Fatal("nilMgr.handlePacket should return false, false")
 	}
 
@@ -551,18 +551,18 @@ func TestUDPNATManager_CachesEvictionAndADMode(t *testing.T) {
 	}
 
 	// LRU eviction in getOrCreateSession when MaxUDPSessions == 1
-	s1, created1, admitted1, fb1 := m.getOrCreateSession(k1, id, ipv4.ProtocolNumber, "udp4", fk0, "", dst1, []byte("p1"))
+	s1, created1, admitted1, fb1 := m.getOrCreateSession(k1, id, ipv4.ProtocolNumber, "udp4", fk0, "", dst1, []byte("p1"), transport.PacketTarget{}, false)
 	if !created1 || !admitted1 || fb1 {
 		t.Fatalf("first session = (%v,%v,%v), want (true,true,false)", created1, admitted1, fb1)
 	}
 	// Existing session hit
-	_, createdSame, admittedSame, _ := m.getOrCreateSession(k1, id, ipv4.ProtocolNumber, "udp4", fk0, "", dst1, []byte("p1b"))
+	_, createdSame, admittedSame, _ := m.getOrCreateSession(k1, id, ipv4.ProtocolNumber, "udp4", fk0, "", dst1, []byte("p1b"), transport.PacketTarget{}, false)
 	if createdSame || !admittedSame {
 		t.Fatalf("existing session = (%v,%v), want (false,true)", createdSame, admittedSame)
 	}
 	// Second distinct key evicts k1 via adoptFlow LRU path
 	fk2, _ := newUDPNATFlowKey(id, dst2)
-	s2, created2, admitted2, fb2 := m.getOrCreateSession(k2, id, ipv4.ProtocolNumber, "udp4", fk2, "", dst2, []byte("p2"))
+	s2, created2, admitted2, fb2 := m.getOrCreateSession(k2, id, ipv4.ProtocolNumber, "udp4", fk2, "", dst2, []byte("p2"), transport.PacketTarget{}, false)
 	if !created2 || !admitted2 || fb2 {
 		t.Fatalf("evicting session = (%v,%v,%v), want (true,true,false)", created2, admitted2, fb2)
 	}

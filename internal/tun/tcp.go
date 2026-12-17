@@ -13,6 +13,7 @@ import (
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/sniff"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -36,6 +37,10 @@ func (s *Service) handleTCPRequest(request *tcp.ForwarderRequest) {
 		return
 	}
 	isDNS := s.isDNSHijackDestination(id.LocalAddress, id.LocalPort)
+	if !isDNS && s.staleFakeIP(destination.Addr()) {
+		s.rejectTCPRequest(request)
+		return
+	}
 	if !isDNS {
 		s.hooksMu.RLock()
 		custom := s.customRoute
@@ -88,21 +93,37 @@ func (s *Service) proxyTCP(conn net.Conn, id stack.TransportEndpointID) error {
 	// dial the original IP. Any other egress receives the name and resolves
 	// it. The peeked bytes are replayed. Skip the peek when the IP already
 	// settles direct, blackhole, or block, unless a custom resolver still
-	// needs the recovered name.
+	// needs the recovered name. A FakeIP hit already knows the domain.
 	name := ""
 	src := io.Reader(conn)
+	fakeDomain, fakeHit := s.lookupFakeIP(destination.Addr())
+	if fakeHit {
+		name = fakeDomain
+	}
 	s.hooksMu.RLock()
 	custom := s.customRoute
 	s.hooksMu.RUnlock()
-	if custom || router.IPNeedsSniff(ip) {
+	if name == "" && (custom || router.IPNeedsSniff(ip)) {
 		name, src = sniff.Peek(conn, sniff.Timeout)
 	}
-	route, err := s.routeTCP(ip, name)
+	var route transport.Transport
+	if fakeHit && !custom {
+		route, err = router.GetRoute(fakeDomain)
+	} else {
+		route, err = s.routeTCP(ip, name)
+	}
 	if err != nil {
 		return fmt.Errorf("route %s: %w", destination, err)
 	}
 	defer utils.Close(route)
 	targetHost := router.DialHost(route, ip, name)
+	if fakeHit {
+		host, herr := fakeDialHost(s.ctx, route, destination.Addr(), fakeDomain)
+		if herr != nil {
+			return herr
+		}
+		targetHost = host
+	}
 	target := net.JoinHostPort(targetHost, strconv.Itoa(int(destination.Port())))
 	if name != "" && targetHost != ip {
 		log.Printf("tun: %s name %q dial %s -> %s", destination, name, targetHost, route) // #nosec G706 -- name is a validated hostname, %q quotes it

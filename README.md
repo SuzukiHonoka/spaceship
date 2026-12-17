@@ -491,6 +491,14 @@ written to the cache only after it parses. `POST /api/routes/test`
 with `{"target":"example.com"}` reports the rule that would match, without
 changing the route cache.
 
+`tun.fake_ip.enabled` answers eligible hijacked A and AAAA queries from a
+bounded virtual pool (`198.18.0.0/15` and, when IPv6 is on, `fc00::/18`) so a
+flow that cannot be sniffed is still routed by its domain. Direct names, local
+names, and the tunnel's own server name keep real answers. An address from
+that pool with no live mapping is rejected, and it is never dialed out the
+direct interface. HTTPS and SVCB answers for a virtual name carry no address
+hints. The pool defaults to 16384 entries and a 1 second TTL.
+
 ## Named Outbounds
 
 `server_addr` and `uuid` are still the outbound tagged `proxy`, and existing

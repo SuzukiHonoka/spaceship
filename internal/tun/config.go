@@ -146,6 +146,8 @@ type Config struct {
 	RouteExcludeAddress []netip.Prefix
 	// OutboundInterface optionally overrides the physical egress interface.
 	OutboundInterface string
+	// FakeIP is the optional virtual DNS pool. Nil keeps hijacked DNS real.
+	FakeIP *FakeIPConfig
 	// AutoRedirect enables Linux nftables transparent TCP redirect acceleration.
 	AutoRedirect bool
 	// AutoRedirectIncludeForward enables PREROUTING capture for LAN forwarding.
@@ -415,7 +417,124 @@ func FromClientConfig(raw *clientConfig.TUN, blockIPv6 bool) (Config, error) {
 			MaxInFlightPerConnection: raw.DNSHijack.MaxInFlightPerConnection,
 		}
 	}
+	fake, err := normalizeFakeIP(raw.FakeIP, addresses, blockIPv6)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.FakeIP = fake
 	return NormalizeConfig(cfg)
+}
+
+// FakeIPConfig is the validated virtual pool. Reserved addresses are the TUN
+// interface and peer addresses that fall inside the pool and must not be
+// allocated.
+type FakeIPConfig struct {
+	Prefix4    netip.Prefix
+	Prefix6    netip.Prefix
+	MaxEntries int
+	TTL        time.Duration
+	Skip       []string
+	Reserved   []netip.Addr
+}
+
+func normalizeFakeIP(raw *clientConfig.FakeIP, tunAddrs []netip.Prefix, blockIPv6 bool) (*FakeIPConfig, error) {
+	if raw == nil || !raw.Enabled {
+		return nil, nil
+	}
+	v4s := raw.Inet4Range
+	if v4s == "" {
+		v4s = "198.18.0.0/15"
+	}
+	v4, err := netip.ParsePrefix(v4s)
+	if err != nil || !v4.Addr().Is4() {
+		return nil, fmt.Errorf("tun: fake_ip.inet4_range %q is invalid", v4s)
+	}
+	var v6 netip.Prefix
+	if !blockIPv6 {
+		v6s := raw.Inet6Range
+		if v6s == "" {
+			v6s = "fc00::/18"
+		}
+		parsed, perr := netip.ParsePrefix(v6s)
+		if perr != nil || !parsed.Addr().Is6() {
+			return nil, fmt.Errorf("tun: fake_ip.inet6_range %q is invalid", v6s)
+		}
+		v6 = parsed
+	}
+	n := raw.MaxEntries
+	if n == 0 {
+		n = 16384
+	}
+	if n < 1 || n > 65536 {
+		return nil, fmt.Errorf("tun: fake_ip.max_entries %d is out of range", n)
+	}
+	ttl := time.Duration(raw.TTLSeconds) * time.Second
+	if raw.TTLSeconds == 0 {
+		ttl = time.Second
+	}
+	if ttl < time.Second || ttl > 5*time.Second {
+		return nil, fmt.Errorf("tun: fake_ip.ttl_seconds must be from 1 to 5")
+	}
+	reserved, err := reserveFakeIP(v4, v6, tunAddrs)
+	if err != nil {
+		return nil, err
+	}
+	return &FakeIPConfig{
+		Prefix4:    v4.Masked(),
+		Prefix6:    v6.Masked(),
+		MaxEntries: n,
+		TTL:        ttl,
+		Skip:       append([]string(nil), raw.SkipDomains...),
+		Reserved:   reserved,
+	}, nil
+}
+
+func reserveFakeIP(v4, v6 netip.Prefix, tunAddrs []netip.Prefix) ([]netip.Addr, error) {
+	var reserved []netip.Addr
+	for _, tunPrefix := range tunAddrs {
+		for _, fake := range []netip.Prefix{v4, v6} {
+			if !fake.IsValid() || !tunPrefix.Overlaps(fake) {
+				continue
+			}
+			if tunPrefix.Bits() <= fake.Bits() {
+				return nil, fmt.Errorf("tun: fake_ip range %s overlaps tun address %s", fake, tunPrefix)
+			}
+			hostBits := tunPrefix.Addr().BitLen() - tunPrefix.Bits()
+			if hostBits > 16 {
+				return nil, fmt.Errorf("tun: fake_ip range %s overlaps tun address %s", fake, tunPrefix)
+			}
+			n := uint64(1) << hostBits
+			base := tunPrefix.Masked().Addr()
+			for i := uint64(0); i < n; i++ {
+				addr, ok := addMasked(base, i)
+				if !ok || !tunPrefix.Contains(addr) {
+					break
+				}
+				if fake.Contains(addr) {
+					reserved = append(reserved, addr)
+				}
+			}
+		}
+	}
+	return reserved, nil
+}
+
+func addMasked(base netip.Addr, offset uint64) (netip.Addr, bool) {
+	raw := base.As16()
+	carry := offset
+	for i := 15; i >= 0 && carry > 0; i-- {
+		sum := uint64(raw[i]) + (carry & 0xff)
+		raw[i] = byte(sum)
+		carry = (carry >> 8) + (sum >> 8)
+	}
+	if carry != 0 {
+		return netip.Addr{}, false
+	}
+	addr := netip.AddrFrom16(raw)
+	if base.Is4() {
+		addr = addr.Unmap()
+	}
+	return addr, true
 }
 
 // RequiredRPCPoolSize returns the minimum number of persistent gRPC
