@@ -147,6 +147,23 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 	l.beginRun(ctx, cfg.BlockIPv6DNS, cfg.TUN != nil)
 	defer l.clearRunState()
 
+	// One split resolver is shared by listen_dns and tun.dns_hijack. Leaving
+	// it unset preserves the tunnel-only exchangers those frontends construct.
+	var split *dns.SplitExchanger
+	if cfg.DNSSplit != nil && cfg.DNSSplit.Enabled {
+		var err error
+		split, err = dns.NewSplitExchanger(dns.SplitConfig{
+			DirectServer: cfg.DNSSplit.DirectServer,
+			BlockRcode:   cfg.DNSSplit.BlockRcode,
+			Timeout:      time.Duration(cfg.DNSSplit.TimeoutSeconds) * time.Second,
+			MaxInFlight:  cfg.DNSSplit.MaxInFlight,
+			CacheSize:    cfg.DNSSplit.CacheSize,
+		})
+		if err != nil {
+			return fmt.Errorf("configure split dns: %w", err)
+		}
+	}
+
 	// Create the Linux gVisor TUN frontend before starting the other listeners so
 	// a device/configuration failure is atomic from the operator's perspective.
 	if cfg.TUN != nil {
@@ -157,6 +174,9 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		tunService, err := tun.New(ctx, tunConfig)
 		if err != nil {
 			return fmt.Errorf("create tun: %w", err)
+		}
+		if split != nil {
+			tunService.SetExchanger(split)
 		}
 		defer utils.Close(tunService)
 
@@ -245,6 +265,9 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		dnsSrv, err := dns.NewServer(cfg.ListenDns, cfg.BlockIPv6DNS)
 		if err != nil {
 			return fmt.Errorf("create dns server failed: %w", err)
+		}
+		if split != nil {
+			dnsSrv.SetExchanger(split)
 		}
 
 		errGroup.Go(func() error {

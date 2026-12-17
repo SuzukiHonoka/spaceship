@@ -40,6 +40,9 @@ type Client struct {
 	// Omit the section to keep reactive degradation detection enabled with
 	// built-in defaults and proactive age/volume rotation disabled.
 	Pool *Pool `json:"pool,omitempty"`
+	// DNSSplit routes DNS by domain rules. Nil or enabled false keeps every
+	// query on the tunnel resolver.
+	DNSSplit *DNSSplit `json:"dns_split,omitempty"`
 }
 
 // Pool configures client gRPC connection health monitoring and graceful

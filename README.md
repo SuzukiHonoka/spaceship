@@ -476,6 +476,39 @@ SPACESHIP_TUN_INTEGRATION=1 \
 go test -count=1 -run '^TestKernelTUNIntegration$' ./internal/tun
 ```
 
+## Split DNS
+
+`dns_split` is off unless `"enabled": true`. While it is off, `listen_dns` and
+`tun.dns_hijack` send every query through the tunnel. When it is on, the QNAME
+is matched against `exact`, `domain`, `regex`, and `default` rules. `cidr`
+rules are skipped, because a query has no address yet.
+
+A `direct` name is resolved at `direct_server`, which must be an IP or
+`ip:port` (a hostname would have to be resolved to learn where to resolve).
+That socket uses the same protected dialer as the rest of Spaceship's egress
+(`SO_MARK`, `IP_BOUND_IF` / `IP_UNICAST_IF`, and `api.SetSocketProtector`). A
+UDP answer with `TC=1` is retried over TCP. `block` and `blackhole` names get
+a synthetic `NXDOMAIN`, or `REFUSED` when `block_rcode` is `"refused"`.
+`proxy` and `forward` names stay on the tunnel `DnsExchange` RPC.
+
+A failure stays on the path that was selected. Direct does not fall back to
+the tunnel, and the tunnel does not fall back to `direct_server`. Either
+failure is `SERVFAIL`. `block_ipv6_dns` suppresses `AAAA` on both paths.
+`cache_size` is an optional TTL cache of direct answers (`0` disables it, the
+maximum is 65536). `Flush` drops that cache. `timeout_seconds` defaults to 3
+and `max_in_flight` defaults to 256.
+
+```json
+"dns_split": {
+  "enabled": true,
+  "direct_server": "223.5.5.5:53",
+  "block_rcode": "nxdomain",
+  "timeout_seconds": 3,
+  "max_in_flight": 256,
+  "cache_size": 4096
+}
+```
+
 ## Benchmarks
 
 Measured in a Linux container (`go1.27.4`, `linux/arm64`, 12 vCPU on Apple M6, `-benchtime=200ms`) over loopback. All throughput numbers reflect end-to-end client-to-server-to-target traffic through Spaceship's transport stack.

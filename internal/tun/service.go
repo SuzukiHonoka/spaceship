@@ -550,6 +550,15 @@ func (s *Service) setExchanger(exchanger spaceshipDNS.WireExchanger) {
 	s.exchanger = exchanger
 }
 
+// SetExchanger installs the resolver used for hijacked DNS. A nil value keeps
+// the tunnel exchanger New installed. Call it before Run.
+func (s *Service) SetExchanger(exchanger spaceshipDNS.WireExchanger) {
+	if exchanger == nil {
+		return
+	}
+	s.setExchanger(exchanger)
+}
+
 // fairDNSShare returns how many concurrent DNS RPCs one DNS client may hold
 // right now, given ceiling as its static upper bound. Clients are DNS-over-TCP
 // connections and DNS-over-UDP sessions counted in dnsClients.

@@ -44,6 +44,15 @@ func NewServer(addr string, blockIPv6DNS bool) (*Server, error) {
 	return srv, nil
 }
 
+// SetExchanger replaces the resolver used by ServeDNS. Call it before Start.
+// A nil exchanger keeps the tunnel DnsExchange client NewServer installed.
+func (s *Server) SetExchanger(ex WireExchanger) {
+	if s == nil || ex == nil {
+		return
+	}
+	s.exchanger = ex
+}
+
 func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if err := dnswire.ValidateQueryMsg(r); err != nil {
 		s.writeErrorResponse(w, r, dnswire.QueryErrorRcode(err), nil)

@@ -157,6 +157,18 @@ func (c *MixedConfig) Apply() error {
 	if c.Role != RoleClient && c.Role != RoleServer {
 		return fmt.Errorf("invalid role: %s", c.Role)
 	}
+	// Validate before any process-wide update. A bad dns_split must leave the
+	// previous routes, marks, and RPC identity untouched.
+	if c.DNSSplit != nil {
+		if c.Role != RoleClient {
+			return errors.New("dns_split is only valid for the client role")
+		}
+		normalized, err := client.NormalizeDNSSplit(c.DNSSplit)
+		if err != nil {
+			return err
+		}
+		c.DNSSplit = normalized
+	}
 
 	var normalizedDNSExchange *server.DNSExchange
 	if c.DNSExchange != nil {

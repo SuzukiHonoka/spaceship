@@ -55,6 +55,57 @@ func TestRedirectOnlyUsesMarkedSystemResolver(t *testing.T) {
 	}
 }
 
+func TestRejectedDNSSplitPreservesPolicy(t *testing.T) {
+	socks.SetUDPSettings(socks.UDPSettings{})
+	defer socks.SetUDPSettings(socks.UDPSettings{})
+	buffer, service := transport.GetBufferSize(), rpc.GetServiceName()
+	for _, split := range []string{
+		`"enabled":true`,
+		`"enabled":true,"direct_server":"dns.example:53"`,
+		`"enabled":true,"direct_server":"1.1.1.1","block_rcode":"servfail"`,
+		`"enabled":true,"direct_server":"1.1.1.1","cache_size":65537`,
+		`"enabled":true,"direct_server":"1.1.1.1","max_in_flight":-1`,
+	} {
+		cfg, err := NewFromString(`{"role":"client","log":"skip","uuid":"valid","udp":{"disable":true},"buffer":128,"path":"rejected-service","dns_split":{` + split + `}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.Apply(); err == nil {
+			t.Fatalf("invalid dns_split accepted: %s", split)
+		}
+		if socks.UDPDisabled() {
+			t.Fatal("failed Apply changed UDP policy")
+		}
+		if transport.GetBufferSize() != buffer || rpc.GetServiceName() != service {
+			t.Fatal("failed Apply changed buffer or RPC policy")
+		}
+	}
+}
+
+func TestDNSSplitNormalizesDirectServer(t *testing.T) {
+	cfg, err := NewFromString(`{
+		"role":"client",
+		"log":"skip",
+		"uuid":"valid",
+		"dns_split":{"enabled":true,"direct_server":"223.5.5.5"}
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DNSSplit.DirectServer != "223.5.5.5:53" {
+		t.Fatalf("direct_server = %q", cfg.DNSSplit.DirectServer)
+	}
+	if cfg.DNSSplit.BlockRcode != "nxdomain" || cfg.DNSSplit.TimeoutSeconds != 3 || cfg.DNSSplit.MaxInFlight != 256 {
+		t.Fatalf("defaults = %+v", cfg.DNSSplit)
+	}
+	if cfg.DNSSplit.CacheSize != 0 {
+		t.Fatalf("cache_size = %d, want 0", cfg.DNSSplit.CacheSize)
+	}
+}
+
 func TestApplyValidatesSOCKSLimits(t *testing.T) {
 	for _, settings := range []string{`"max_connections":-1`, `"max_connections":65537`, `"handshake_timeout":-1`} {
 		cfg, err := NewFromString(`{"role":"client","uuid":"valid","socks":{` + settings + `}}`)
