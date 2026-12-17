@@ -530,6 +530,51 @@ still refuses a blocked address.
 "default_outbound": "auto"
 ```
 
+## QUIC Transport
+
+QUIC is an optional second carrier for the same tunnel. It is off unless the
+server sets `quic.enabled` and a client selects `"transport": "quic"`. The
+gRPC listener keeps running, so gRPC and QUIC clients can share one server and
+one port number (TCP for gRPC, UDP for QUIC). Both carriers run the same
+handlers, so users, `proxy_sessions`, `dns_exchange` limits, and statistics
+are shared: a user holding a QUIC session counts against the same per-user
+limit as a gRPC one.
+
+The server needs `ssl`. QUIC always uses TLS 1.3 with 0-RTT disabled.
+`listen` defaults to the server's `listen` address. `max_idle_timeout_seconds`
+defaults to 60 (maximum 600), `max_incoming_streams` (per connection) to 1024
+(maximum 65536), `max_connections` to 4096 (maximum 65536), `enable_datagrams`
+to true, and `alpn` to `h3`. Users must be UUIDs to use QUIC, because the
+stream header carries the user id in binary. A peer that does not present a
+known user within 10 seconds is disconnected before any proxy session exists.
+
+```json
+"quic": {"enabled": true, "listen": ":443", "max_idle_timeout_seconds": 60, "max_incoming_streams": 1024, "enable_datagrams": true}
+```
+
+On the client, `transport` applies to `server_addr`, and each named outbound
+has its own `transport` and optional `quic` section. A named QUIC outbound with
+no `quic` section uses the top-level one. QUIC needs `"tls": true`. It ignores
+`mux` and rejects a uTLS `tls_fingerprint` and a per-outbound `pool`.
+`keepalive_seconds` defaults to 15 and must be less than
+`max_idle_timeout_seconds` (default 60). `alpn` must match the server.
+The client keeps one QUIC connection per outbound and opens a stream per TCP
+session, UDP session, or DNS exchange. UDP payloads travel as RFC 9221
+datagrams when both sides enable them. A payload too large for a datagram
+falls back to the session's stream. The QUIC socket uses the same protected
+dialer as other egress, and a TUN network change moves new streams to a fresh
+connection while open ones finish on the old one. To fall back to gRPC when
+UDP is blocked, put a QUIC outbound and a gRPC outbound in a `failover` group.
+
+```json
+"transport": "quic",
+"tls": true,
+"quic": {"enable_datagrams": true, "keepalive_seconds": 15, "max_idle_timeout_seconds": 60}
+```
+
+quic-go may log that it could not raise the UDP receive buffer. Raise
+`net.core.rmem_max` and `net.core.wmem_max` (about 7.5 MB) for full throughput.
+
 ## Split DNS
 
 `dns_split` is off unless `"enabled": true`. While it is off, `listen_dns` and

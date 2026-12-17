@@ -25,6 +25,9 @@ type Outbound struct {
 	TLSFingerprint string `json:"tls_fingerprint,omitempty"`
 	Mux            uint8  `json:"mux"`
 	Pool           *Pool  `json:"pool,omitempty"`
+	// Transport is "grpc" (default) or "quic".
+	Transport string `json:"transport,omitempty"`
+	QUIC      *QUIC  `json:"quic,omitempty"`
 }
 
 // OutboundGroup selects among outbound tags. Members may name outbounds or

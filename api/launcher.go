@@ -21,6 +21,7 @@ import (
 	"github.com/SuzukiHonoka/spaceship/v2/internal/tun"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
 	"github.com/SuzukiHonoka/spaceship/v2/pkg/config"
+	clientcfg "github.com/SuzukiHonoka/spaceship/v2/pkg/config/client"
 	"github.com/SuzukiHonoka/spaceship/v2/pkg/logger"
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
@@ -97,6 +98,18 @@ func (l *Launcher) launchServer(ctx context.Context, cfg *config.MixedConfig) er
 		}
 		return nil
 	})
+	if q := cfg.Server.QUIC; q != nil && q.Enabled {
+		qs, err := newQUICServer(s, cfg)
+		if err != nil {
+			return fmt.Errorf("create quic server failed: %w", err)
+		}
+		errGroup.Go(func() error {
+			if err := qs.ListenAndServe(ctx, q.Listen); err != nil {
+				return fmt.Errorf("serve quic failed: %w", err)
+			}
+			return nil
+		})
+	}
 	errGroup.Go(func() error {
 		return l.listenSignal(ctx)
 	})
@@ -154,7 +167,7 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 	// initialize pool. Legacy server_addr stays the "proxy" tag and keeps
 	// reading SetUUID on each RPC. Named outbounds capture the uuid from
 	// this config. Destroy closes every pool.
-	if len(cfg.Outbounds) > 0 {
+	if len(cfg.Outbounds) > 0 || cfg.Transport == clientcfg.TransportQUIC {
 		specs := make(map[string]client.OutboundSpec, len(cfg.Outbounds)+1)
 		if cfg.ServerAddr != "" {
 			specs[client.ProxyPool] = client.OutboundSpec{
@@ -166,6 +179,8 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 				Mux:            cfg.Mux,
 				CAs:            cfg.CAs,
 				Policy:         client.GetPoolPolicy(),
+				Transport:      cfg.Transport,
+				QUIC:           quicOptions(cfg.Client.QUIC),
 			}
 		}
 		for tag, spec := range cfg.Outbounds {
@@ -190,6 +205,8 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 				Mux:            spec.Mux,
 				CAs:            cfg.CAs,
 				Policy:         policy,
+				Transport:      spec.Transport,
+				QUIC:           quicOptions(spec.QUIC),
 			}
 		}
 		if err := client.InitOutbounds(specs); err != nil {

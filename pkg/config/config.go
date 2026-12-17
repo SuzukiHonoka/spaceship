@@ -147,9 +147,38 @@ func (c *MixedConfig) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
+	// Client and Server both name their section "quic". encoding/json drops
+	// a key that two embedded structs share, so decode it for the role.
+	if raw, ok := fields["quic"]; ok && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if err := c.decodeQUIC(raw); err != nil {
+			return err
+		}
+	}
 	raw, present := fields["idle_timeout"]
 	c.decodedFromJSON = true
 	c.idleTimeoutSet = present && !bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+	return nil
+}
+
+func (c *MixedConfig) decodeQUIC(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	switch c.Role {
+	case RoleServer:
+		var q server.QUIC
+		if err := dec.Decode(&q); err != nil {
+			return fmt.Errorf("quic (server): %w", err)
+		}
+		c.Server.QUIC = &q
+	case RoleClient:
+		var q client.QUIC
+		if err := dec.Decode(&q); err != nil {
+			return fmt.Errorf("quic (client): %w", err)
+		}
+		c.Client.QUIC = &q
+	default:
+		return fmt.Errorf("quic requires role %q or %q", RoleServer, RoleClient)
+	}
 	return nil
 }
 
@@ -255,6 +284,10 @@ func (c *MixedConfig) Apply() error {
 			}
 			normalizedOutbounds = normalized
 		}
+	}
+	transportPlan, err := c.normalizeTransports(normalizedOutbounds)
+	if err != nil {
+		return err
 	}
 
 	var normalizedDNSExchange *server.DNSExchange
@@ -666,6 +699,7 @@ func (c *MixedConfig) Apply() error {
 	}
 
 	c.Mux = effectiveMux
+	transportPlan.commit(c)
 	if normalizedDNSExchange != nil {
 		c.DNSExchange = normalizedDNSExchange
 	}

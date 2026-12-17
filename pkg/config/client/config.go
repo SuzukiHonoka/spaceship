@@ -25,8 +25,13 @@ type Client struct {
 	// TLSFingerprint selects the uTLS ClientHello fingerprint used when TLS is
 	// enabled: "chrome" (default), "firefox", "safari", "edge", "ios",
 	// "randomized", or "none"/"golang" for Go's standard crypto/tls.
-	TLSFingerprint string        `json:"tls_fingerprint,omitempty"`
-	Routes         router.Routes `json:"route,omitempty"`
+	TLSFingerprint string `json:"tls_fingerprint,omitempty"`
+	// Transport carries the legacy server_addr outbound over "grpc" (default)
+	// or "quic". QUIC tunes that outbound and is the default tuning for named
+	// outbounds using transport quic without a quic section of their own.
+	Transport string        `json:"transport,omitempty"`
+	QUIC      *QUIC         `json:"quic,omitempty"`
+	Routes    router.Routes `json:"route,omitempty"`
 	// IdleTimeout is gRPC connection idle timeout in seconds.
 	// For decoded JSON, omission keeps the transport default and explicit 0
 	// disables the timeout. The int type is retained for source compatibility.

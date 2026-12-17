@@ -71,6 +71,9 @@ func TestExampleConfigs(t *testing.T) {
 	if err := server.Apply(); err != nil {
 		t.Fatalf("server example Apply() = %v", err)
 	}
+	if server.Server.QUIC == nil || server.Server.QUIC.Enabled {
+		t.Fatal("server example must show the quic section, disabled")
+	}
 }
 
 func loadExample(t *testing.T, path string) *MixedConfig {

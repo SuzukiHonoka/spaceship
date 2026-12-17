@@ -11,5 +11,12 @@
   "dns": {
     "type": "common",
     "server": "8.8.8.8"
+  },
+  "quic": {
+    "enabled": false,
+    "listen": ":443",
+    "max_idle_timeout_seconds": 60,
+    "max_incoming_streams": 1024,
+    "enable_datagrams": true
   }
 }

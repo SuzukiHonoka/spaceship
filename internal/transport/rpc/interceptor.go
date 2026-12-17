@@ -16,6 +16,13 @@ const MetadataKeyUserID = "x-user-id"
 
 type userIDContextKey struct{}
 
+// WithUserID returns ctx carrying uid as the authenticated user. Carriers
+// other than gRPC (QUIC) authenticate on their own and use it so handlers see
+// the same identity the gRPC interceptors install.
+func WithUserID(ctx context.Context, uid string) context.Context {
+	return context.WithValue(ctx, userIDContextKey{}, uid)
+}
+
 // UserIDFromContext retrieves the validated user ID from context.
 func UserIDFromContext(ctx context.Context) (string, bool) {
 	id, ok := ctx.Value(userIDContextKey{}).(string)

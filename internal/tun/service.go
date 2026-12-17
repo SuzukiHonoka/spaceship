@@ -17,6 +17,7 @@ import (
 	spaceshipDNS "github.com/SuzukiHonoka/spaceship/v2/internal/dns"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
+	rpcClient "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -277,11 +278,13 @@ func configureGVisorTCP(netstack *stack.Stack) {
 
 // ResetNetwork cancels and clears active UDP NAT sessions so stale sockets are
 // dropped immediately when the host switches networks (for example Wi-Fi to
-// cellular). TCP flows and the TUN interface itself remain intact.
+// cellular). TCP flows and the TUN interface itself remain intact. QUIC
+// outbounds move new streams to a connection from a fresh socket.
 func (s *Service) ResetNetwork() {
 	if s == nil {
 		return
 	}
+	rpcClient.ResetNetwork()
 	if s.udpNAT != nil {
 		s.udpNAT.resetAll()
 	}

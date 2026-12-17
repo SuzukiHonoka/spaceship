@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
+	quictransport "github.com/SuzukiHonoka/spaceship/v2/internal/transport/quic"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
@@ -26,12 +27,32 @@ type OutboundSpec struct {
 	Mux            uint8
 	CAs            []string
 	Policy         PoolPolicy
+	// Transport selects the carrier: "" or TransportGRPC, or TransportQUIC.
+	Transport string
+	QUIC      QUICOptions
 }
 
+// OutboundPool is one named outbound. Exactly one of queue (gRPC) and quic is
+// set.
 type OutboundPool struct {
 	tag   string
 	uuid  string
 	queue *ConnQueue
+	quic  *quictransport.Pool
+}
+
+func (p *OutboundPool) live() bool { return p != nil && (p.queue != nil || p.quic != nil) }
+
+func (p *OutboundPool) close() {
+	if p == nil {
+		return
+	}
+	if p.queue != nil {
+		p.queue.Destroy()
+	}
+	if p.quic != nil {
+		_ = p.quic.Close()
+	}
 }
 
 type poolRegistry struct {
@@ -52,9 +73,7 @@ func (r *poolRegistry) destroy() {
 		return
 	}
 	for _, pool := range r.pools {
-		if pool != nil && pool.queue != nil {
-			pool.queue.Destroy()
-		}
+		pool.close()
 	}
 }
 
@@ -78,8 +97,11 @@ func lookupPool(tag string) *OutboundPool {
 // NewNamed checks a connection out of the named pool. The legacy pool is "proxy".
 func NewNamed(tag string) (*Client, error) {
 	pool := lookupPool(tag)
-	if pool == nil || pool.queue == nil {
+	if !pool.live() {
 		return nil, fmt.Errorf("connection pool %q is not initialized", tag)
+	}
+	if pool.quic != nil {
+		return &Client{ProxyClient: pool.quic, DoneFunc: noopDone, quic: pool.quic}, nil
 	}
 	conn, done, err := pool.queue.GetConn()
 	if err != nil {
@@ -92,6 +114,9 @@ func NewNamed(tag string) (*Client, error) {
 // server fails here, before the caller starts a request. New itself stays
 // lazy so the legacy proxy checkout does not wait on the hot path.
 func EnsureReady(c *Client) error {
+	if c != nil && c.quic != nil {
+		return ensureQUICReady(c.quic)
+	}
 	if c == nil || c.wrapper == nil {
 		return fmt.Errorf("nil client")
 	}
@@ -112,7 +137,7 @@ func snapshotPools() []*OutboundPool {
 	}
 	tags := make([]string, 0, len(reg.pools))
 	for tag, pool := range reg.pools {
-		if pool != nil && pool.queue != nil {
+		if pool.live() {
 			tags = append(tags, tag)
 		}
 	}
@@ -146,9 +171,7 @@ func InitOutbounds(specs map[string]OutboundSpec) error {
 		pool, err := openPool(tag, spec)
 		if err != nil {
 			for _, pool := range opened {
-				if pool.queue != nil {
-					pool.queue.Destroy()
-				}
+				pool.close()
 			}
 			return fmt.Errorf("init outbound %q: %w", tag, err)
 		}
@@ -165,6 +188,18 @@ func openPool(tag string, spec OutboundSpec) (*OutboundPool, error) {
 	getID := func() string { return pool.uuid }
 	if tag == ProxyPool && spec.UUID == "" {
 		getID = getUUID
+	}
+	switch spec.Transport {
+	case "", TransportGRPC:
+	case TransportQUIC:
+		qp, err := openQUICPool(spec, getID)
+		if err != nil {
+			return nil, fmt.Errorf("setup quic transport failed: %w", err)
+		}
+		pool.quic = qp
+		return pool, nil
+	default:
+		return nil, fmt.Errorf("unknown transport %q", spec.Transport)
 	}
 	factory, err := newCredentialFactory(spec.TLS, spec.Host, spec.TLSFingerprint, spec.CAs...)
 	if err != nil {

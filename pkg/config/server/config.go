@@ -13,4 +13,6 @@ type Server struct {
 	// Fallback is an optional decoy for active probes. It requires ssl.
 	// Leave it unset to keep the native grpc.Serve path.
 	Fallback *Fallback `json:"fallback,omitempty"`
+	// QUIC adds an optional QUIC listener next to the gRPC one.
+	QUIC *QUIC `json:"quic,omitempty"`
 }

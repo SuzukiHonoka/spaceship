@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
+	quictransport "github.com/SuzukiHonoka/spaceship/v2/internal/transport/quic"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
 	proto "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/proto"
 	rpcutils "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/utils"
@@ -39,6 +40,7 @@ type Client struct {
 	proto.ProxyClient
 	DoneFunc func() error
 	wrapper  *ConnWrapper
+	quic     *quictransport.Pool
 }
 
 // SetPoolPolicy installs the process-wide gRPC pool health and rotation policy
@@ -217,11 +219,11 @@ func GetConnectionStatus() string {
 		return "Connection pool not initialized"
 	}
 	if len(pools) == 1 && pools[0].tag == ProxyPool {
-		return pools[0].queue.GetConnectionStatus()
+		return poolStatus(pools[0])
 	}
 	parts := make([]string, len(pools))
 	for i, pool := range pools {
-		parts[i] = pool.tag + ": " + pool.queue.GetConnectionStatus()
+		parts[i] = pool.tag + ": " + poolStatus(pool)
 	}
 	return strings.Join(parts, "; ")
 }
@@ -229,6 +231,17 @@ func GetConnectionStatus() string {
 // GetConnectionSummary returns connection pool statistics across every named pool.
 func GetConnectionSummary() (total, active int, currentLoad uint32) {
 	for _, pool := range snapshotPools() {
+		if pool.quic != nil {
+			st := pool.quic.Stats()
+			if st.Connected {
+				total++
+				if st.ActiveStreams > 0 {
+					active++
+				}
+				currentLoad += uint32(min(st.ActiveStreams, int64(^uint32(0))))
+			}
+			continue
+		}
 		n, busy, load := pool.queue.GetConnectionSummary()
 		total += n
 		active += busy
@@ -245,12 +258,12 @@ func LogConnectionStatus() {
 		return
 	}
 	if len(pools) == 1 && pools[0].tag == ProxyPool {
-		pools[0].queue.LogConnectionStatus()
+		logPoolStatus(pools[0])
 		return
 	}
 	for _, pool := range pools {
-		log.Printf("gRPC pool %s:", pool.tag)
-		pool.queue.LogConnectionStatus()
+		log.Printf("pool %s:", pool.tag)
+		logPoolStatus(pool)
 	}
 }
 
@@ -263,7 +276,12 @@ func GetConnectionDetails() []ConnectionDetail {
 	}
 	details := make([]ConnectionDetail, 0)
 	for _, pool := range pools {
-		part := pool.queue.GetConnectionDetails()
+		var part []ConnectionDetail
+		if pool.quic != nil {
+			part = quicConnectionDetail(pool.quic)
+		} else {
+			part = pool.queue.GetConnectionDetails()
+		}
 		for i := range part {
 			part[i].Tag = pool.tag
 		}
@@ -277,9 +295,28 @@ func GetConnectionDetails() []ConnectionDetail {
 func GetDrainingCount() int {
 	n := 0
 	for _, pool := range snapshotPools() {
+		if pool.quic != nil {
+			n += pool.quic.Stats().Draining
+			continue
+		}
 		n += pool.queue.GetDrainingCount()
 	}
 	return n
+}
+
+func poolStatus(pool *OutboundPool) string {
+	if pool.quic != nil {
+		return quicConnectionStatus(pool.quic)
+	}
+	return pool.queue.GetConnectionStatus()
+}
+
+func logPoolStatus(pool *OutboundPool) {
+	if pool.quic != nil {
+		logQUICStatus(pool.quic)
+		return
+	}
+	pool.queue.LogConnectionStatus()
 }
 
 // Example usage and explanation of connection status display:

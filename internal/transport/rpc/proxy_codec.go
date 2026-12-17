@@ -705,5 +705,10 @@ func consumeUvarint(b []byte) (uint64, int) {
 	return 0, -1
 }
 
+// Codec returns the Proxy codec. Carriers other than gRPC frame the same
+// protobuf messages with it so offered and retained payload buffers keep the
+// gRPC path's ownership rules.
+func Codec() encoding.CodecV2 { return proxyCodec{} }
+
 // Ensure proxyCodec satisfies the interface at compile time.
 var _ encoding.CodecV2 = proxyCodec{}

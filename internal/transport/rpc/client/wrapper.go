@@ -20,6 +20,7 @@ import (
 // ConnectionDetail holds individual connection information for web display
 type ConnectionDetail struct {
 	Tag               string  `json:"tag,omitempty"`
+	Transport         string  `json:"transport,omitempty"` // "quic" for QUIC outbounds; empty for gRPC
 	ID                int     `json:"id"`
 	Load              uint32  `json:"load"`
 	Status            string  `json:"status"`             // active/idle based on load
