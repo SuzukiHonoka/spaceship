@@ -13,6 +13,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// mergeHoldBeforeSend, when set by a test, runs before the merge goroutine
+// offers an item, so the test can order that offer against done.
+var mergeHoldBeforeSend atomic.Pointer[func(*stream)]
+
 // recvItem is one frame read by a merging reader goroutine.
 type recvItem struct {
 	body []byte
@@ -81,6 +85,9 @@ func (s *stream) startMerge(terminal func(typ byte) error, readErr func(error) e
 				default:
 					it.err = terminal(typ)
 				}
+				if hold := mergeHoldBeforeSend.Load(); hold != nil {
+					(*hold)(s)
+				}
 				select {
 				case s.items <- it:
 				case <-s.done:
@@ -95,6 +102,8 @@ func (s *stream) startMerge(terminal func(typ byte) error, readErr func(error) e
 }
 
 // recvMerged returns the next frame from the stream or the datagram queue.
+// It also returns once the adapter is finished, because the merge goroutine
+// may drop its last item when it sees done first.
 func (s *stream) recvMerged(m any) error {
 	var body []byte
 	select {
@@ -104,7 +113,25 @@ func (s *stream) recvMerged(m any) error {
 		}
 		body = it.body
 	case body = <-s.dg.in:
+	case <-s.done:
+		return s.closedErr()
 	}
+	return s.decodeMerged(body, m)
+}
+
+// closedErr reports why a finished stream ended. A local release is the
+// caller's own context ending or the stream being closed, as on gRPC.
+func (s *stream) closedErr() error {
+	if err := s.str.Context().Err(); err != nil {
+		if cause := context.Cause(s.str.Context()); cause != nil {
+			return cause
+		}
+		return err
+	}
+	return context.Canceled
+}
+
+func (s *stream) decodeMerged(body []byte, m any) error {
 	if err := s.fr.codec.Unmarshal(mem.BufferSlice{mem.SliceBuffer(body)}, m); err != nil {
 		return status.Errorf(codes.Internal, "quic: decode message: %v", err)
 	}

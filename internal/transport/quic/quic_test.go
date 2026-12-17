@@ -728,3 +728,49 @@ func TestServerBoundsUnauthenticatedStreams(t *testing.T) {
 		t.Fatalf("refused %d streams, want %d", refused, opened-maxPreAuthStreams)
 	}
 }
+
+// TestCancelUnblocksMergedReceive cancels datagram-enabled UDP streams while
+// Recv is blocked. The client ignores stream frames, so the merge goroutine
+// is left holding the stream's end and competing with done: before done was
+// observed by recvMerged, Recv could block forever.
+func TestCancelUnblocksMergedReceive(t *testing.T) {
+	env := startEnv(t, nil, nil)
+	// Hold every merged item until the stream is finished, so the offer
+	// always races with done and the goroutine often takes the done case.
+	hold := func(s *stream) {
+		select {
+		case <-s.done:
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	mergeHoldBeforeSend.Store(&hold)
+	defer mergeHoldBeforeSend.Store(nil)
+	for i := range 200 {
+		ctx, cancel := context.WithCancel(context.Background())
+		s, err := env.pool.ProxyPacket(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Send(&proxy.PacketFrame{Init: &proxy.PacketInit{}}); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := s.Recv(); err != nil || f.Status != proxy.PacketStatus_PacketAccepted {
+			t.Fatalf("iteration %d: accept = %v, %v", i, f, err)
+		}
+		recvErr := make(chan error, 1)
+		go func() { _, err := s.Recv(); recvErr <- err }()
+		time.Sleep(time.Duration(i%5) * time.Millisecond)
+		cancel()
+		select {
+		case err := <-recvErr:
+			if status.Code(err) != codes.Canceled {
+				t.Fatalf("iteration %d: Recv after cancel = %v, want Canceled", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			buf := make([]byte, 1<<16)
+			n := runtime.Stack(buf, true)
+			t.Fatalf("iteration %d: Recv stayed blocked after cancel\n%s", i, buf[:n])
+		}
+		waitStreams(t, env.pool, 0)
+	}
+}

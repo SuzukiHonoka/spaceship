@@ -334,9 +334,13 @@ func (c *MixedConfig) Apply() error {
 		if err != nil {
 			return err
 		}
-		if effectiveMux == 0 {
+		// A QUIC outbound keeps one connection that multiplexes every
+		// session as a stream, so the gRPC pool size does not apply to it.
+		switch {
+		case c.Transport == client.TransportQUIC:
+		case effectiveMux == 0:
 			effectiveMux = requiredMux
-		} else if effectiveMux < requiredMux {
+		case effectiveMux < requiredMux:
 			return fmt.Errorf(
 				"mux %d is too small for tun capacity; need at least %d",
 				effectiveMux,
@@ -345,7 +349,7 @@ func (c *MixedConfig) Apply() error {
 		}
 		if normalizedOutbounds != nil {
 			for tag, spec := range normalizedOutbounds.Outbounds {
-				if spec == nil {
+				if spec == nil || spec.Transport == client.TransportQUIC {
 					continue
 				}
 				if spec.Mux == 0 {

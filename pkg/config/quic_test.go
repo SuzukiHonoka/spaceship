@@ -2,6 +2,8 @@ package config
 
 import (
 	"strings"
+
+	"github.com/SuzukiHonoka/spaceship/v2/internal/tun"
 	"testing"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
@@ -155,5 +157,50 @@ func TestRejectedQUICPreservesPolicy(t *testing.T) {
 		if cfg.Server.QUIC != nil && cfg.Server.QUIC.MaxIncomingStreams != 0 {
 			t.Fatal("failed Apply committed server quic defaults")
 		}
+	}
+}
+
+func TestTUNMuxRequirementSkipsQUICOutbounds(t *testing.T) {
+	if !tun.Supported() {
+		t.Skip("TUN is not supported on this platform")
+	}
+	const tunSection = `"tun":{"name":"spaceship0","dns_hijack":{"enabled":true}}`
+	apply := func(fields string) (*MixedConfig, error) {
+		mux := `"mux":1,`
+		if strings.Contains(fields, "outbounds") {
+			mux = ""
+		}
+		cfg, err := NewFromString("{" + quicClientBase + `,"tls":true,` + mux + tunSection + fields + "}")
+		if err != nil {
+			return nil, err
+		}
+		return cfg, cfg.Apply()
+	}
+	if _, err := apply(""); err == nil || !strings.Contains(err.Error(), "too small for tun capacity") {
+		t.Fatalf("gRPC mux 1 with TUN = %v, want the capacity rejection", err)
+	}
+	cfg, err := apply(`,"transport":"quic"`)
+	if err != nil {
+		t.Fatalf("QUIC mux 1 with TUN = %v", err)
+	}
+	if cfg.Mux != 1 {
+		t.Fatalf("QUIC mux = %d, want it left at 1", cfg.Mux)
+	}
+
+	const obs = `,"outbounds":{"q":{"server_addr":"q.example:443","uuid":"3a1f6c2e-9b4d-4e8a-b7c5-1d2e3f4a5b6c","tls":true,"transport":"quic","mux":1},` +
+		`"g":{"server_addr":"g.example:443","uuid":"3a1f6c2e-9b4d-4e8a-b7c5-1d2e3f4a5b6c","tls":true}}`
+	cfg, err = apply(obs)
+	if err != nil {
+		t.Fatalf("QUIC outbound mux 1 with TUN = %v", err)
+	}
+	if q := cfg.Outbounds["q"]; q.Mux != 1 {
+		t.Fatalf("QUIC outbound mux = %d, want 1", q.Mux)
+	}
+	if g := cfg.Outbounds["g"]; g.Mux < 2 {
+		t.Fatalf("gRPC outbound mux = %d, want it raised for TUN", g.Mux)
+	}
+	if _, err := apply(`,"outbounds":{"g":{"server_addr":"g.example:443","uuid":"3a1f6c2e-9b4d-4e8a-b7c5-1d2e3f4a5b6c","tls":true,"mux":1}}`); err == nil ||
+		!strings.Contains(err.Error(), `outbound "g" mux 1`) {
+		t.Fatalf("gRPC outbound mux 1 with TUN = %v, want the capacity rejection", err)
 	}
 }
