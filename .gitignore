@@ -3,6 +3,8 @@
 test
 vendor
 *.json
+!config-client-example.json
+!config-server-example.json
 build
 # compiled root binary (cmd/spaceship output); anchored so cmd/spaceship/ stays tracked
 /spaceship

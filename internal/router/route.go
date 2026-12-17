@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"cmp"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/netip"
@@ -14,6 +16,15 @@ import (
 	"strings"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
+)
+
+const (
+	// maxRouteExtBytes bounds a route file so a huge or hostile path cannot
+	// exhaust memory while GenerateCache builds the match tables.
+	maxRouteExtBytes int64 = 32 << 20
+	// maxRouteExtLine is the scanner token limit. A longer line fails the
+	// load instead of being dropped.
+	maxRouteExtLine = 64 << 10
 )
 
 var (
@@ -83,29 +94,17 @@ func (r *Route) GenerateCache() error {
 	log.Printf("generating %s-route cache..", r.MatchType)
 
 	// Build a local merged slice so r.Sources is never mutated.
-	// This prevents duplicate entries if GenerateCache() is called more than once
-	// (e.g., on config reload) when r.Ext points to a file.
-	sources := r.Sources
+	// Clip drops spare capacity: appending file entries must not overwrite
+	// the caller's backing array when Sources was allocated larger than its
+	// length. Rebuilding from r.Sources (not the previous merge) also keeps
+	// GenerateCache idempotent across reloads.
+	sources := slices.Clip(r.Sources)
 	if r.Ext != "" {
 		log.Printf("reading route-ext from file: %s", r.Ext)
-		f, err := os.Open(r.Ext)
+		fileSources, err := readRouteExt(r.Ext)
 		if err != nil {
-			return fmt.Errorf("read from path: %s failed: %w", r.Ext, err)
+			return err
 		}
-		var fileSources []string
-		b := bufio.NewScanner(f)
-		for b.Scan() {
-			line := strings.TrimSpace(b.Text())
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			fileSources = append(fileSources, line)
-		}
-		if err := b.Err(); err != nil {
-			utils.Close(f)
-			return fmt.Errorf("read from path: %s scan failed: %w", r.Ext, err)
-		}
-		utils.Close(f)
 		sources = append(sources, fileSources...)
 	}
 	// Reset caches before rebuilding to ensure idempotency.
@@ -167,6 +166,53 @@ func (r *Route) GenerateCache() error {
 		return fmt.Errorf("unknown route type: %s, cannot generate cache", r.MatchType)
 	}
 	return nil
+}
+
+// readRouteExt loads non-empty, non-comment lines from path.
+// The file is capped at maxRouteExtBytes and each line at maxRouteExtLine.
+func readRouteExt(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read from path: %s failed: %w", path, err)
+	}
+	defer utils.Close(f)
+
+	counted := &byteCounter{r: f}
+	scanner := bufio.NewScanner(io.LimitReader(counted, maxRouteExtBytes+1))
+	scanner.Buffer(make([]byte, 0, 4096), maxRouteExtLine)
+
+	var lines []string
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return nil, fmt.Errorf("read from path: %s line exceeds %d bytes", path, maxRouteExtLine)
+		}
+		return nil, fmt.Errorf("read from path: %s scan failed: %w", path, err)
+	}
+	if counted.n > maxRouteExtBytes {
+		return nil, fmt.Errorf("read from path: %s exceeds %d bytes", path, maxRouteExtBytes)
+	}
+	return lines, nil
+}
+
+// byteCounter counts bytes pulled from r. LimitReader reports EOF once its
+// cap is reached, so the count is what distinguishes a full legal file from
+// one that was cut off.
+type byteCounter struct {
+	r io.Reader
+	n int64
+}
+
+func (c *byteCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func (r *Route) Match(dst string) bool {

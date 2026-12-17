@@ -29,6 +29,10 @@ Usage of spaceship:
   -v    show spaceship version
 ```
 
+`config-client-example.json` and `config-server-example.json` are minimal
+configs that `pkg/config` unmarshals in tests. The sections below describe the
+optional fields those files leave at their defaults.
+
 ## SOCKS Resource Limits
 
 SOCKS listeners bound both pending handshakes and established sessions. Defaults
@@ -189,12 +193,21 @@ SPACESHIP_REDIRECT_INTEGRATION_IPV6=1 \
 go test -count=1 -run '^TestNetfilterRedirectIntegration$' ./internal/redirect
 ```
 
-## Linux TUN Frontend
+## TUN Frontend
 
 The client can terminate IP packets from a TUN interface in its own gVisor
 network stack. Spaceship implements this frontend directly; it does not embed
-or invoke `tun2socks`. General TUN traffic is TCP and UDP. Each UDP 4-tuple is
-one session, closed after 60 seconds without a datagram in either direction.
+or invoke `tun2socks`. The same config runs on Linux (`/dev/net/tun`), macOS
+(`utun`), Windows (Wintun; `wintun_path` overrides the DLL search), and Android
+(the `VpnService` fd passed as `file_descriptor` or adopted later with
+`api.Launcher.ServeTUN`). Android and iOS never install routes themselves: the
+OS VPN service owns them, and `route_mode: "auto"` is rejected there.
+
+General TUN traffic is TCP and UDP. Each UDP flow is one session. `udp_mapping`
+selects RFC 4787 mapping: `eim` (default, endpoint-independent / full cone),
+`ad` (address-dependent), or `apd` (address-and-port-dependent). `udp_filtering`
+selects filtering the same way, with `eif` as the default. `udp_idle_timeout_seconds`
+closes a flow after silence in both directions; zero selects 60 seconds.
 UDP sessions count against `max_connections` but may hold at most
 `max_udp_sessions` of it, so TCP always keeps the rest. At that cap a new
 4-tuple replaces the least recently active UDP session instead of being
@@ -270,10 +283,12 @@ direct TCP/UDP egress, forward-proxy connection, and pure-Go resolver sockets.
 The policy-routing rules must exempt that mark from the TUN or the tunnel will
 recursively capture its own control traffic.
 
-`route_mode` currently accepts only `manual`. Spaceship creates the named
-`IFF_TUN|IFF_NO_PI` interface, sets its MTU, and brings it up, but deliberately
-does not change host addresses, routes, or policy rules. This keeps a bad config
-from replacing a production host's default route. One local-host pattern is:
+`route_mode` accepts `manual` (default) or `auto`.
+
+`manual` creates the interface, sets its MTU, and brings it up, but does not
+change host addresses, routes, or policy rules. This keeps a bad config from
+replacing a production host's default route. On Linux the device is
+`IFF_TUN|IFF_NO_PI`. One local-host pattern is:
 
 ```shell
 # Run after Spaceship has created spaceship0.
@@ -296,6 +311,29 @@ is required, assign an appropriate IPv6 address and install equivalent `ip -6
 route` and `ip -6 rule` entries. Remove the capture rule before stopping
 Spaceship; otherwise new connections will be black-holed by a route whose TUN
 reader no longer exists.
+
+`auto` configures the interface addresses, routes, and DNS on Linux, macOS, and
+Windows. Omit `address` and Spaceship assigns `198.18.0.1/30` and
+`fdfe:dcba:9876::1/126`. `route_exclude_address` lists CIDRs that stay on the
+physical network, such as a LAN. `outbound_interface` pins the physical egress
+used to keep Spaceship's own sockets out of the tunnel (`IP_BOUND_IF` on macOS,
+`IP_UNICAST_IF` on Windows, `SO_BINDTODEVICE` on Linux). Empty auto-detects the
+default physical interface on macOS and Windows. `auto` cannot be combined with
+an external `file_descriptor`.
+
+```json
+"tun": {
+  "route_mode": "auto",
+  "route_exclude_address": ["10.0.0.0/8", "192.168.0.0/16"],
+  "auto_redirect": true
+}
+```
+
+`auto_redirect` is Linux-only and requires `route_mode: "auto"`. It installs
+nftables rules that send TCP to Spaceship's redirect listener and leave UDP on
+the TUN. `auto_redirect_include_forward` also captures forwarded LAN traffic in
+the `PREROUTING` chains, for a Linux router. Both flags are rejected on every
+other OS.
 
 Creating the interface and setting `SO_MARK` require Linux network
 administration capability (normally `CAP_NET_ADMIN`) and access to
@@ -412,16 +450,22 @@ instead falls back to the older `DnsResolve` RPC, which still resolves through
 the tunnel but drops EDNS and non-answer sections, so existing deployments keep
 working when clients are upgraded first.
 
-All non-DNS UDP traffic remains unsupported and is rejected by the netstack with
-an ICMP unreachable, so a QUIC client falls back to TCP immediately instead of
-stalling. Note that this applies to DNS too when `dns_hijack` is disabled: the
-netstack then registers no UDP protocol at all, and DNS sent through the TUN
-fails. Either enable `dns_hijack` or exempt port 53 from the capture rule so
-those queries never enter the TUN. Spaceship logs a warning at startup when TUN
-is enabled without DNS hijacking.
-Because TUN destinations are IP literals, Spaceship route matching has the same
-constraint as transparent REDIRECT: CIDR, exact-IP, and default rules apply,
-while domain rules cannot infer a hostname.
+General UDP is forwarded. QUIC, WebRTC, and other non-DNS flows are sessions;
+they are not answered with ICMP unreachable. With `dns_hijack` disabled, port
+53 is an ordinary UDP flow rather than the Spaceship resolver. Enable
+`dns_hijack` when those queries should stay on the authenticated DNS RPC.
+Spaceship logs a warning at startup when TUN is enabled without DNS hijacking.
+
+TUN destinations arrive as IP literals. Spaceship peeks the first TCP flight
+for an HTTP/1 Host or a TLS 1.0–1.3 Server Name Indication, and the first UDP
+datagram for a QUIC Initial SNI. `domain`, `exact`, and `regex` rules match
+that recovered name. `cidr` and exact-IP rules still match the original
+address, and the first matching rule wins. A client-supplied name cannot
+bypass a `cidr` or `exact` rule that blocks the address: a direct dial uses
+that address, so a name rule selecting `direct` loses to the block. Direct and
+blackhole dial the original IP. Every other egress receives the recovered name
+and resolves it there. Flows that are not HTTP, TLS, or QUIC keep the IP as
+their only route key. The same peek applies to the Linux redirect listener.
 
 The opt-in Linux integration test creates an isolated network namespace and
 checks the real TUN device, kernel route, gVisor TCP handshake/stream, and
@@ -527,8 +571,21 @@ Note that `proxy` is the current proto source package name
 
 ## Safety
 
-Spaceship currently uses pure gRPC with the insecure option. For secure communication, it is highly recommended to set
-up a reverse proxy with TLS, such as `Nginx + TLS`.
+Spaceship speaks gRPC. Without `ssl`, the server uses insecure credentials
+(`h2c`) and should sit behind a TLS reverse proxy such as the Nginx snippet
+above. With `ssl.cert` and `ssl.key`, the server terminates TLS 1.3 itself
+(`h2`) and can be reached directly. Clients set `"tls": true` and may select a
+uTLS ClientHello with `tls_fingerprint`: `chrome` (default when TLS is on and
+the field is omitted), `firefox`, `safari`, `edge`, `ios`, `randomized`, or
+`none` / `golang` for Go's standard `crypto/tls`.
+
+The client `pool` section watches the gRPC connections for TCP degradation and
+can rotate them. Omit the section to keep reactive detection on and proactive
+rotation off. `max_conn_age` (seconds) and `max_conn_bytes_mib` turn on jittered
+drain-and-replace. `drain_timeout` (seconds) bounds how long a draining
+connection waits for active streams; zero waits until those streams finish.
+`disable_degradation_detection` turns the reactive path off. A pooled
+connection that loses its transport reconnects in the background.
 
 ## Development Status
 

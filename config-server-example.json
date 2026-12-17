@@ -1,0 +1,15 @@
+{
+  "role": "server",
+  "listen": ":443",
+  "ssl": {
+    "cert": "/etc/spaceship/fullchain.pem",
+    "key": "/etc/spaceship/privkey.pem"
+  },
+  "users": [
+    {"uuid": "00000000-0000-0000-0000-000000000001", "remark": "example"}
+  ],
+  "dns": {
+    "type": "common",
+    "server": "8.8.8.8"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "role": "client",
+  "server_addr": "tunnel.example.com:443",
+  "host": "tunnel.example.com",
+  "uuid": "00000000-0000-0000-0000-000000000001",
+  "tls": true,
+  "tls_fingerprint": "chrome",
+  "listen_socks": "127.0.0.1:1080",
+  "listen_http": "127.0.0.1:8080",
+  "mux": 2,
+  "pool": {
+    "max_conn_age": 1800
+  },
+  "dns": {
+    "type": "common",
+    "server": "1.1.1.1"
+  },
+  "route": [
+    {"src": ["lan.example"], "dst": "direct", "type": "domain"},
+    {"dst": "proxy", "type": "default"}
+  ]
+}
