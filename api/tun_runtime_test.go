@@ -65,7 +65,7 @@ func TestServeTUNRefusesRequiredMarkTheClientDidNotInstall(t *testing.T) {
 	launcher := NewLauncher()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	launcher.beginRun(ctx, false, false)
+	launcher.beginRun(ctx, false, false, nil)
 	defer launcher.clearRunState()
 
 	err := launcher.ServeTUN(&client.TUN{RouteMode: "manual"})
@@ -83,7 +83,7 @@ func TestServeTUNRefusesExplicitMarkMismatch(t *testing.T) {
 	launcher := NewLauncher()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	launcher.beginRun(ctx, false, false)
+	launcher.beginRun(ctx, false, false, nil)
 	defer launcher.clearRunState()
 
 	fd := 0
@@ -107,7 +107,7 @@ func TestServeTUNAcceptsInstalledMark(t *testing.T) {
 	launcher := NewLauncher()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	launcher.beginRun(ctx, false, false)
+	launcher.beginRun(ctx, false, false, nil)
 	defer launcher.clearRunState()
 
 	// The fd passes config validation but is not open, so the device open
@@ -130,7 +130,7 @@ func TestServeTUNRejectsEmbeddedTUNAndResetIsIdle(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	l.beginRun(ctx, false, true)
+	l.beginRun(ctx, false, true, nil)
 	defer l.clearRunState()
 
 	fd := 0

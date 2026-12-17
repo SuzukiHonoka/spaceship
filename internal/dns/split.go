@@ -54,8 +54,9 @@ func NewSplitExchanger(cfg SplitConfig) (*SplitExchanger, error) {
 	}
 	proxy := cfg.Proxy
 	if proxy == nil {
-		// Legacy DnsResolve stays inside the tunnel wrapper. Direct and block
-		// names never reach it, including during the one-minute capability cache.
+		// listen_dns wants the pre-2.2 DnsResolve fallback. tun.dns_hijack must
+		// pass NewRPCExchanger instead: an Unimplemented tunnel stays SERVFAIL
+		// there, and the legacy cache must not be shared with that path.
 		proxy = newLegacyFallbackExchanger(NewRPCExchanger(), rpcLegacyResolver{})
 	}
 	match := cfg.Match
@@ -162,11 +163,17 @@ func cacheKey(query *dns.Msg, network proto.Network, blockIPv6 bool) string {
 	if blockIPv6 {
 		v6 = "1"
 	}
+	// A 4096-byte EDNS answer must not be reused for a 512-byte UDP client.
+	udpSize := 0
+	if network == proto.Network_UDP {
+		udpSize = dnswire.UDPSize(query)
+	}
 	return strings.ToLower(q.Name) +
 		"|" + strconv.FormatUint(uint64(q.Qtype), 10) +
 		"|" + strconv.FormatUint(uint64(q.Qclass), 10) +
 		"|" + do + cd +
 		"|" + network.String() +
+		"|" + strconv.Itoa(udpSize) +
 		"|" + v6
 }
 

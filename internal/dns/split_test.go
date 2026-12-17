@@ -437,6 +437,49 @@ func TestSplitLegacyFallbackStaysOnProxyNames(t *testing.T) {
 	}
 }
 
+func TestSplitCacheSeparatesUDPBufferSizes(t *testing.T) {
+	var calls atomic.Int32
+	direct := &scriptedExchanger{fn: func(_ int, wire []byte) ([]byte, error) {
+		calls.Add(1)
+		query := parseQueryMsg(t, wire)
+		msg := new(dns.Msg)
+		msg.SetReply(query)
+		msg.Answer = []dns.RR{&dns.A{
+			Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 30},
+			A:   net.IPv4(192, 0, 2, 7),
+		}}
+		return msg.Pack()
+	}}
+	split, err := NewSplitExchanger(SplitConfig{
+		CacheSize: 4,
+		Direct:    direct,
+		Proxy:     &scriptedExchanger{fn: func(int, []byte) ([]byte, error) { return nil, errors.New("proxy") }},
+		Match: func(string) (router.Egress, bool) {
+			return router.EgressDirect, true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := new(dns.Msg)
+	large.SetQuestion("sized.example.", dns.TypeA)
+	large.SetEdns0(4096, false)
+	largeWire, err := large.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	small := mustQuery(t, "sized.example.", dns.TypeA)
+	if _, err := split.Exchange(context.Background(), largeWire, proto.Network_UDP, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := split.Exchange(context.Background(), small, proto.Network_UDP, false); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want a separate cache entry for each UDP buffer size", calls.Load())
+	}
+}
+
 func TestDirectUDPReadsLargeEDNSAnswer(t *testing.T) {
 	ln, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {

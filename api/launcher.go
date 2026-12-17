@@ -151,30 +151,38 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 	}
 
 	errGroup, ctx := errgroup.WithContext(ctx)
-	// Publish the client before opening TUN. A dynamic attachment has to fail
-	// while this launch already owns one, including if that open fails later.
-	l.beginRun(ctx, cfg.BlockIPv6DNS, cfg.TUN != nil)
-	defer l.clearRunState()
-
-	// One split resolver is shared by listen_dns and tun.dns_hijack. Leaving
-	// it unset preserves the tunnel-only exchangers those frontends construct.
-	var split *dns.SplitExchanger
+	// listen_dns may fall back to DnsResolve. tun.dns_hijack must not: an
+	// older server stays SERVFAIL so the wire message, including EDNS, is
+	// not silently replaced. Both share one direct resolver so max_in_flight
+	// is a single cap. Built before beginRun so ServeTUN cannot see a live
+	// client with a nil resolver.
+	var listenSplit, tunSplit *dns.SplitExchanger
 	if cfg.DNSSplit != nil && cfg.DNSSplit.Enabled {
-		var err error
-		split, err = dns.NewSplitExchanger(dns.SplitConfig{
-			DirectServer: cfg.DNSSplit.DirectServer,
-			BlockRcode:   cfg.DNSSplit.BlockRcode,
-			Timeout:      time.Duration(cfg.DNSSplit.TimeoutSeconds) * time.Second,
-			MaxInFlight:  cfg.DNSSplit.MaxInFlight,
-			CacheSize:    cfg.DNSSplit.CacheSize,
-		})
+		timeout := time.Duration(cfg.DNSSplit.TimeoutSeconds) * time.Second
+		direct, err := dns.NewDirectExchanger(cfg.DNSSplit.DirectServer, timeout, cfg.DNSSplit.MaxInFlight)
 		if err != nil {
 			return fmt.Errorf("configure split dns: %w", err)
 		}
-		l.tunMu.Lock()
-		l.dnsSplit = split
-		l.tunMu.Unlock()
+		base := dns.SplitConfig{
+			Direct:     direct,
+			BlockRcode: cfg.DNSSplit.BlockRcode,
+			CacheSize:  cfg.DNSSplit.CacheSize,
+		}
+		listenSplit, err = dns.NewSplitExchanger(base)
+		if err != nil {
+			return fmt.Errorf("configure split dns: %w", err)
+		}
+		tunCfg := base
+		tunCfg.Proxy = dns.NewRPCExchanger()
+		tunSplit, err = dns.NewSplitExchanger(tunCfg)
+		if err != nil {
+			return fmt.Errorf("configure split dns: %w", err)
+		}
 	}
+	// Publish the client before opening TUN. A dynamic attachment has to fail
+	// while this launch already owns one, including if that open fails later.
+	l.beginRun(ctx, cfg.BlockIPv6DNS, cfg.TUN != nil, tunSplit)
+	defer l.clearRunState()
 
 	// Create the Linux gVisor TUN frontend before starting the other listeners so
 	// a device/configuration failure is atomic from the operator's perspective.
@@ -187,8 +195,8 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		if err != nil {
 			return fmt.Errorf("create tun: %w", err)
 		}
-		if split != nil {
-			tunService.SetExchanger(split)
+		if tunSplit != nil {
+			tunService.SetExchanger(tunSplit)
 		}
 		defer utils.Close(tunService)
 
@@ -278,8 +286,8 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		if err != nil {
 			return fmt.Errorf("create dns server failed: %w", err)
 		}
-		if split != nil {
-			dnsSrv.SetExchanger(split)
+		if listenSplit != nil {
+			dnsSrv.SetExchanger(listenSplit)
 		}
 
 		errGroup.Go(func() error {

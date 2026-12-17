@@ -43,6 +43,10 @@ func (s *Server) serveDemux(ln net.Listener) error {
 	if s.Ctx == nil {
 		return errors.New("rpc: nil server context")
 	}
+	// demuxCtx ends on server cancel and on an http.Serve failure, so a
+	// handshake and an in-flight decoy request stop in both cases.
+	demuxCtx, demuxCancel := context.WithCancel(s.Ctx)
+	defer demuxCancel()
 	defer utils.Close(ln)
 	log.Printf("rpc: listening at %s with tls fallback", ln.Addr())
 
@@ -63,7 +67,7 @@ func (s *Server) serveDemux(ln net.Listener) error {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.dispatchFallback(w, r, proxy, decoySlots)
 		}),
-		BaseContext: func(net.Listener) context.Context { return s.Ctx },
+		BaseContext: func(net.Listener) context.Context { return demuxCtx },
 		Protocols:   protocols,
 		// Advertise the same stream cap as grpc.Server. A zero IdleTimeout
 		// leaves mux connections to the gRPC keepalive instead of closing
@@ -90,7 +94,7 @@ func (s *Server) serveDemux(ln net.Listener) error {
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
-		s.acceptFallback(ln, ready, handshakeSlots, &handshakes, stop)
+		s.acceptFallback(ln, ready, handshakeSlots, &handshakes, stop, demuxCtx)
 	}()
 
 	var runErr error
@@ -101,8 +105,14 @@ func (s *Server) serveDemux(ln net.Listener) error {
 		runErr = err
 	}
 
+	// Cancel before the accept loop observes stop, so a handshake already
+	// running does not sit out the full handshake deadline.
+	demuxCancel()
 	close(stop)
 	utils.Close(ln)
+	// acceptFallback may be between taking a slot and wg.Add. Wait until it
+	// has returned before Wait, or a zero counter races with Add.
+	<-acceptDone
 	handshakes.Wait()
 	utils.Close(ready)
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -116,7 +126,6 @@ func (s *Server) serveDemux(ln net.Listener) error {
 	}
 	proxy.CloseIdleConnections()
 	s.stopRegisteredGRPC()
-	<-acceptDone
 	return runErr
 }
 
@@ -139,7 +148,7 @@ func (s *Server) stopRegisteredGRPC() {
 	}
 }
 
-func (s *Server) acceptFallback(ln net.Listener, ready *queueListener, slots chan struct{}, wg *sync.WaitGroup, stop <-chan struct{}) {
+func (s *Server) acceptFallback(ln net.Listener, ready *queueListener, slots chan struct{}, wg *sync.WaitGroup, stop <-chan struct{}, ctx context.Context) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -157,14 +166,13 @@ func (s *Server) acceptFallback(ln net.Listener, ready *queueListener, slots cha
 			defer wg.Done()
 			defer s.fallbackHandshakes.Add(-1)
 			defer func() { <-slots }()
-			s.handshakeFallback(conn, ready)
+			s.handshakeFallback(ctx, conn, ready)
 		}()
 	}
 }
 
-func (s *Server) handshakeFallback(conn net.Conn, ready *queueListener) {
+func (s *Server) handshakeFallback(ctx context.Context, conn net.Conn, ready *queueListener) {
 	tlsConn := tls.Server(conn, s.outerTLS)
-	ctx := s.Ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}

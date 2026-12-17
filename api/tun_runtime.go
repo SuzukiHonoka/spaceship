@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 
+	"github.com/SuzukiHonoka/spaceship/v2/internal/dns"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/tun"
 	"github.com/SuzukiHonoka/spaceship/v2/pkg/config/client"
@@ -18,11 +19,14 @@ type tunSession struct {
 	done    chan struct{}
 }
 
-func (l *Launcher) beginRun(ctx context.Context, blockIPv6DNS bool, embeddedTUN bool) {
+func (l *Launcher) beginRun(ctx context.Context, blockIPv6DNS bool, embeddedTUN bool, split *dns.SplitExchanger) {
 	l.tunMu.Lock()
 	l.runCtx = ctx
 	l.blockIPv6DNS = blockIPv6DNS
 	l.tunEmbedded = embeddedTUN
+	// Published with runCtx so ServeTUN cannot observe a running client that
+	// has not yet installed its resolver.
+	l.dnsSplit = split
 	l.tunMu.Unlock()
 }
 

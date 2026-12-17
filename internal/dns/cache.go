@@ -113,10 +113,12 @@ func adjustCachedTTL(wire []byte, elapsed time.Duration) ([]byte, bool) {
 	}
 	out := make([]byte, len(wire))
 	copy(out, wire)
-	seconds := uint32(elapsed / time.Second)
-	if seconds == 0 {
+	// A negative elapsed is a clock step backwards. Casting it to uint32
+	// would wrap and expire every cached answer.
+	if elapsed < time.Second {
 		return out, true
 	}
+	seconds := uint32(elapsed / time.Second)
 	msg := new(dns.Msg)
 	if err := msg.Unpack(out); err != nil {
 		return nil, false
