@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,7 +54,9 @@ func NewSplitExchanger(cfg SplitConfig) (*SplitExchanger, error) {
 	}
 	proxy := cfg.Proxy
 	if proxy == nil {
-		proxy = NewRPCExchanger()
+		// Legacy DnsResolve stays inside the tunnel wrapper. Direct and block
+		// names never reach it, including during the one-minute capability cache.
+		proxy = newLegacyFallbackExchanger(NewRPCExchanger(), rpcLegacyResolver{})
 	}
 	match := cfg.Match
 	if match == nil {
@@ -101,14 +104,20 @@ func (s *SplitExchanger) Exchange(ctx context.Context, wireQuery []byte, network
 	case router.EgressBlock, router.EgressBlackHole:
 		return packDNS(dnswire.ErrorResponse(query, s.blockRcode))
 	case router.EgressDirect:
-		if wire, hit := s.cache.get(cacheKey(query, blockIPv6)); hit {
-			return wire, nil
+		key := cacheKey(query, network, blockIPv6)
+		if wire, hit := s.cache.get(key); hit {
+			// Stub resolvers drop a reply whose ID is not the one they just sent.
+			if len(wire) >= 12 {
+				wire[0] = byte(query.Id >> 8)
+				wire[1] = byte(query.Id)
+				return wire, nil
+			}
 		}
 		wire, err := s.direct.Exchange(ctx, wireQuery, network, blockIPv6)
 		if err != nil {
 			return nil, err
 		}
-		s.store(query, blockIPv6, wire)
+		s.store(query, network, blockIPv6, wire)
 		return wire, nil
 	default:
 		// Proxy, forward, and any later named egress stay on the tunnel.
@@ -126,7 +135,7 @@ func (s *SplitExchanger) Flush() {
 	s.cache.flush()
 }
 
-func (s *SplitExchanger) store(query *dns.Msg, blockIPv6 bool, wire []byte) {
+func (s *SplitExchanger) store(query *dns.Msg, network proto.Network, blockIPv6 bool, wire []byte) {
 	if s.cache == nil || query == nil {
 		return
 	}
@@ -134,20 +143,43 @@ func (s *SplitExchanger) store(query *dns.Msg, blockIPv6 bool, wire []byte) {
 	if err := msg.Unpack(wire); err != nil {
 		return
 	}
-	ttl, ok := minPositiveTTL(msg)
+	ttl, ok := cacheableTTL(msg)
 	if !ok {
 		return
 	}
-	s.cache.add(cacheKey(query, blockIPv6), wire, ttl)
+	s.cache.add(cacheKey(query, network, blockIPv6), wire, ttl)
 }
 
-func cacheKey(query *dns.Msg, blockIPv6 bool) string {
+func cacheKey(query *dns.Msg, network proto.Network, blockIPv6 bool) string {
 	q := query.Question[0]
-	flag := "0"
-	if blockIPv6 {
-		flag = "1"
+	do, cd, v6 := "0", "0", "0"
+	if query.CheckingDisabled {
+		cd = "1"
 	}
-	return strings.ToLower(q.Name) + "|" + dns.TypeToString[q.Qtype] + "|" + flag
+	if opt := query.IsEdns0(); opt != nil && opt.Do() {
+		do = "1"
+	}
+	if blockIPv6 {
+		v6 = "1"
+	}
+	return strings.ToLower(q.Name) +
+		"|" + strconv.FormatUint(uint64(q.Qtype), 10) +
+		"|" + strconv.FormatUint(uint64(q.Qclass), 10) +
+		"|" + do + cd +
+		"|" + network.String() +
+		"|" + v6
+}
+
+// cacheableTTL is the smallest positive record TTL for a complete NOERROR or
+// NXDOMAIN answer. Failures and truncated messages are not cached.
+func cacheableTTL(msg *dns.Msg) (time.Duration, bool) {
+	if msg == nil || msg.Truncated {
+		return 0, false
+	}
+	if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
+		return 0, false
+	}
+	return minPositiveTTL(msg)
 }
 
 func minPositiveTTL(msg *dns.Msg) (time.Duration, bool) {

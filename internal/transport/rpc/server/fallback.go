@@ -40,6 +40,9 @@ func (s *Server) serveDemux(ln net.Listener) error {
 	if s.fallback == nil || s.outerTLS == nil {
 		return errors.New("rpc: fallback demux is not configured")
 	}
+	if s.Ctx == nil {
+		return errors.New("rpc: nil server context")
+	}
 	defer utils.Close(ln)
 	log.Printf("rpc: listening at %s with tls fallback", ln.Addr())
 
@@ -47,20 +50,31 @@ func (s *Server) serveDemux(ln net.Listener) error {
 	if err != nil {
 		return err
 	}
-	slots := make(chan struct{}, s.fallback.MaxConcurrent)
+	limit := s.fallback.MaxConcurrent
+	if limit < 1 {
+		limit = 1
+	}
+	decoySlots := make(chan struct{}, limit)
+	handshakeSlots := make(chan struct{}, limit)
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetHTTP2(true)
 	httpSrv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			s.dispatchFallback(w, r, proxy, slots)
+			s.dispatchFallback(w, r, proxy, decoySlots)
 		}),
-		Protocols:         protocols,
+		BaseContext: func(net.Listener) context.Context { return s.Ctx },
+		Protocols:   protocols,
+		// Advertise the same stream cap as grpc.Server. A zero IdleTimeout
+		// leaves mux connections to the gRPC keepalive instead of closing
+		// them after a minute of quiet.
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams: int(rpc.MaxConcurrentStreams),
+		},
 		ReadHeaderTimeout: s.fallback.HandshakeTimeout(),
-		IdleTimeout:       60 * time.Second,
 	}
 
-	ready := newQueueListener(ln.Addr(), s.fallback.MaxConcurrent)
+	ready := newQueueListener(ln.Addr(), limit)
 	serveErr := make(chan error, 1)
 	go func() {
 		err := httpSrv.Serve(ready)
@@ -71,15 +85,14 @@ func (s *Server) serveDemux(ln net.Listener) error {
 		serveErr <- nil
 	}()
 
+	stop := make(chan struct{})
+	var handshakes sync.WaitGroup
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
-		s.acceptFallback(ln, ready)
+		s.acceptFallback(ln, ready, handshakeSlots, &handshakes, stop)
 	}()
 
-	if s.Ctx == nil {
-		return errors.New("rpc: nil server context")
-	}
 	var runErr error
 	select {
 	case <-s.Ctx.Done():
@@ -88,32 +101,76 @@ func (s *Server) serveDemux(ln net.Listener) error {
 		runErr = err
 	}
 
+	close(stop)
 	utils.Close(ln)
+	handshakes.Wait()
 	utils.Close(ready)
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := httpSrv.Shutdown(shutCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Printf("rpc: fallback http shutdown: %v", err)
+	shutErr := httpSrv.Shutdown(shutCtx)
+	cancel()
+	if shutErr != nil && !errors.Is(shutErr, http.ErrServerClosed) {
+		log.Printf("rpc: fallback http shutdown: %v", shutErr)
+		if err := httpSrv.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("rpc: fallback http close: %v", err)
+		}
 	}
-	s.srv.GracefulStop()
+	proxy.CloseIdleConnections()
+	s.stopRegisteredGRPC()
 	<-acceptDone
 	return runErr
 }
 
-func (s *Server) acceptFallback(ln net.Listener, ready *queueListener) {
+// stopRegisteredGRPC drains ServeHTTP streams. Serve was never called, so a
+// GracefulStop that does not return is followed by Stop.
+func (s *Server) stopRegisteredGRPC() {
+	if s == nil || s.srv == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		s.srv.GracefulStop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		s.srv.Stop()
+		<-done
+	}
+}
+
+func (s *Server) acceptFallback(ln net.Listener, ready *queueListener, slots chan struct{}, wg *sync.WaitGroup, stop <-chan struct{}) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go s.handshakeFallback(conn, ready)
+		select {
+		case <-stop:
+			utils.Close(conn)
+			return
+		case slots <- struct{}{}:
+		}
+		wg.Add(1)
+		s.fallbackHandshakes.Add(1)
+		go func() {
+			defer wg.Done()
+			defer s.fallbackHandshakes.Add(-1)
+			defer func() { <-slots }()
+			s.handshakeFallback(conn, ready)
+		}()
 	}
 }
 
 func (s *Server) handshakeFallback(conn net.Conn, ready *queueListener) {
 	tlsConn := tls.Server(conn, s.outerTLS)
-	_ = tlsConn.SetDeadline(time.Now().Add(s.fallback.HandshakeTimeout()))
-	if err := tlsConn.Handshake(); err != nil {
+	ctx := s.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	handshakeCtx, cancel := context.WithTimeout(ctx, s.fallback.HandshakeTimeout())
+	defer cancel()
+	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
 		utils.Close(conn)
 		return
 	}
@@ -124,7 +181,7 @@ func (s *Server) handshakeFallback(conn net.Conn, ready *queueListener) {
 }
 
 func (s *Server) dispatchFallback(w http.ResponseWriter, r *http.Request, proxy http.Handler, slots chan struct{}) {
-	if r.ProtoMajor == 2 && grpcRequest(r) && s.authorizedGRPC(r) {
+	if r.ProtoMajor == 2 && s.grpcRequest(r) && s.authorizedGRPC(r) {
 		s.srv.ServeHTTP(w, r)
 		return
 	}
@@ -138,35 +195,42 @@ func (s *Server) dispatchFallback(w http.ResponseWriter, r *http.Request, proxy 
 	proxy.ServeHTTP(w, r)
 }
 
-func grpcRequest(r *http.Request) bool {
-	if r == nil || r.URL == nil {
+func (s *Server) grpcRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil || s.servicePrefix == "" {
 		return false
 	}
-	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+	if !grpcContentType(r.Header.Get("Content-Type")) {
 		return false
 	}
-	prefix := "/" + rpc.GetServiceName()
-	return r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/")
+	return r.URL.Path == s.servicePrefix || strings.HasPrefix(r.URL.Path, s.servicePrefix+"/")
 }
 
-// authorizedGRPC reports whether the request carries a user id the server
-// already accepts. A miss is a decoy response, not a gRPC Unauthenticated
-// status, so a probe of the service path looks like the fallback site.
+// grpcContentType matches the types the gRPC server itself accepts.
+// application/grpc-web is a browser transport and stays on the decoy.
+func grpcContentType(header string) bool {
+	media := header
+	if i := strings.IndexByte(media, ';'); i >= 0 {
+		media = media[:i]
+	}
+	media = strings.TrimSpace(media)
+	return strings.EqualFold(media, "application/grpc") || strings.HasPrefix(strings.ToLower(media), "application/grpc+")
+}
+
+// authorizedGRPC uses the same user-id check as the gRPC interceptor: the
+// first x-user-id value, without trimming and without an Authorization alias.
+// Anything else is a decoy response, so a probe never sees grpc-status.
 func (s *Server) authorizedGRPC(r *http.Request) bool {
-	if s.matchUser == nil {
+	if s.matchUser == nil || r == nil {
 		return false
 	}
-	if id := strings.TrimSpace(r.Header.Get(rpc.MetadataKeyUserID)); id != "" && s.matchUser(id) {
-		return true
+	values := r.Header.Values(rpc.MetadataKeyUserID)
+	if len(values) == 0 || values[0] == "" {
+		return false
 	}
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
-		return s.matchUser(strings.TrimSpace(auth[7:]))
-	}
-	return false
+	return s.matchUser(values[0])
 }
 
-func newFallbackProxy(fb *config.Fallback) (http.Handler, error) {
+func newFallbackProxy(fb *config.Fallback) (*fallbackProxy, error) {
 	if fb == nil || fb.Addr == "" {
 		return nil, errors.New("rpc: fallback address is empty")
 	}
@@ -199,10 +263,19 @@ func newFallbackProxy(fb *config.Fallback) (http.Handler, error) {
 	}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
+			inHost := ""
+			if pr.In != nil {
+				inHost = pr.In.Host
+			}
 			pr.SetURL(target)
-			pr.Out.Host = target.Host
-			// The decoy should not learn it is behind Spaceship, and a
-			// grpc-status header must not leak back to a probe.
+			// Keep the caller's Host so a local virtual-host decoy still
+			// routes. A TLS decoy with an explicit name uses that name.
+			switch {
+			case fb.TLS && fb.ServerName != "":
+				pr.Out.Host = fb.ServerName
+			case inHost != "":
+				pr.Out.Host = inHost
+			}
 			pr.Out.Header.Del("X-Forwarded-For")
 			pr.Out.Header.Del("Grpc-Status")
 			pr.Out.Header.Del("Grpc-Message")
@@ -217,7 +290,18 @@ func newFallbackProxy(fb *config.Fallback) (http.Handler, error) {
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
 	}
-	return proxy, nil
+	return &fallbackProxy{Handler: proxy, transport: transport}, nil
+}
+
+type fallbackProxy struct {
+	http.Handler
+	transport *http.Transport
+}
+
+func (p *fallbackProxy) CloseIdleConnections() {
+	if p != nil && p.transport != nil {
+		p.transport.CloseIdleConnections()
+	}
 }
 
 // queueListener is the handoff from the TLS accept loop to http.Server.

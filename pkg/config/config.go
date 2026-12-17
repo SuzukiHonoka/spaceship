@@ -157,8 +157,9 @@ func (c *MixedConfig) Apply() error {
 	if c.Role != RoleClient && c.Role != RoleServer {
 		return fmt.Errorf("invalid role: %s", c.Role)
 	}
-	// Validate before any process-wide update. A bad dns_split must leave the
-	// previous routes, marks, and RPC identity untouched.
+	// Validate before any process-wide update. A bad dns_split or fallback must
+	// leave both the previous process policy and this config value untouched.
+	var normalizedDNSSplit *client.DNSSplit
 	if c.DNSSplit != nil {
 		if c.Role != RoleClient {
 			return errors.New("dns_split is only valid for the client role")
@@ -167,8 +168,9 @@ func (c *MixedConfig) Apply() error {
 		if err != nil {
 			return err
 		}
-		c.DNSSplit = normalized
+		normalizedDNSSplit = normalized
 	}
+	var normalizedFallback *server.Fallback
 	if c.Fallback != nil {
 		if c.Role != RoleServer {
 			return errors.New("fallback is only valid for the server role")
@@ -180,7 +182,7 @@ func (c *MixedConfig) Apply() error {
 		if err != nil {
 			return err
 		}
-		c.Fallback = normalized
+		normalizedFallback = normalized
 	}
 
 	var normalizedDNSExchange *server.DNSExchange
@@ -547,6 +549,12 @@ func (c *MixedConfig) Apply() error {
 	}
 	if normalizedProxySessions != nil {
 		c.ProxySessions = normalizedProxySessions
+	}
+	if normalizedDNSSplit != nil {
+		c.DNSSplit = normalizedDNSSplit
+	}
+	if normalizedFallback != nil {
+		c.Fallback = normalizedFallback
 	}
 	networkPolicyCommitted = true
 	return nil

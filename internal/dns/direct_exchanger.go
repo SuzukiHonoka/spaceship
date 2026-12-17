@@ -82,6 +82,11 @@ func (d *DirectExchanger) Exchange(ctx context.Context, wireQuery []byte, networ
 			return nil, err
 		}
 	}
+	// A UDP caller cannot accept a TCP-sized answer. Fit it to the size the
+	// query advertised, the same way the tunnel DnsExchange path does.
+	if network == proto.Network_UDP {
+		response.Truncate(dnswire.UDPSize(query))
+	}
 	return packDNS(response)
 }
 
@@ -113,19 +118,26 @@ func (d *DirectExchanger) roundTrip(ctx context.Context, query *dns.Msg, network
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
-	wire := &dns.Conn{Conn: conn}
+	// UDPSize 0 makes miekg read into a 512-byte buffer and fail any EDNS answer
+	// that is larger, even when the query advertised a bigger buffer.
+	wire := &dns.Conn{Conn: conn, UDPSize: dnswire.MaxMessageSize}
 	// Copy so a UDP attempt and its TCP retry each pack a clean message.
 	if err := wire.WriteMsg(query.Copy()); err != nil {
 		return nil, fmt.Errorf("dns: write %s query: %w", network, err)
 	}
-	response, err := wire.ReadMsg()
-	if err != nil {
-		return nil, fmt.Errorf("dns: read %s response: %w", network, err)
+	for {
+		response, err := wire.ReadMsg()
+		if err != nil {
+			return nil, fmt.Errorf("dns: read %s response: %w", network, err)
+		}
+		if response == nil || !response.Response || response.Id != query.Id || !dnswire.QuestionsEqual(query, response) {
+			if network == "udp" && response != nil && response.Id != query.Id {
+				continue
+			}
+			return nil, errors.New("dns: direct response does not match the query")
+		}
+		return response, nil
 	}
-	if response == nil || !response.Response || !dnswire.QuestionsEqual(query, response) {
-		return nil, errors.New("dns: direct response does not match the query")
-	}
-	return response, nil
 }
 
 func packDNS(msg *dns.Msg) ([]byte, error) {

@@ -22,24 +22,24 @@ func BenchmarkServeDNSLegacyCapability(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			s, _ := NewServer("127.0.0.1:0", false)
 			attempts := 0
-			s.exchanger = fakeWireExchanger{exchange: func(context.Context, []byte, proto.Network, bool) ([]byte, error) {
+			wrapped := newLegacyFallbackExchanger(fakeWireExchanger{exchange: func(context.Context, []byte, proto.Network, bool) ([]byte, error) {
 				attempts++
 				return nil, status.Error(codes.Unimplemented, "old server")
-			}}
-			s.legacy = fakeLegacyResolver{resolve: func(context.Context, *mdns.Msg, bool) ([]mdns.RR, int, error) {
+			}}, fakeLegacyResolver{resolve: func(context.Context, *mdns.Msg, bool) ([]mdns.RR, int, error) {
 				attempts++
 				return nil, mdns.RcodeSuccess, nil
-			}}
-			s.legacyNotice.Do(func() {})
+			}}).(*legacyFallbackExchanger)
+			wrapped.notice.Do(func() {})
+			s.exchanger = wrapped
 			query := new(mdns.Msg).SetQuestion("example.com.", mdns.TypeA)
 			if cached {
-				s.legacyUntil.Store(time.Now().Add(time.Hour).UnixNano())
+				wrapped.until.Store(time.Now().Add(time.Hour).UnixNano())
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
 				if !cached {
-					s.legacyUntil.Store(0)
+					wrapped.until.Store(0)
 				}
 				s.ServeDNS(new(responseRecorder), query)
 			}

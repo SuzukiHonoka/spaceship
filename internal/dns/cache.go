@@ -4,6 +4,8 @@ import (
 	"container/list"
 	"sync"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 // responseCache is a fixed-capacity LRU of direct DNS answers. A zero max
@@ -18,10 +20,11 @@ type responseCache struct {
 }
 
 type cacheEntry struct {
-	key  string
-	wire []byte
-	exp  time.Time
-	elem *list.Element
+	key    string
+	wire   []byte
+	exp    time.Time
+	stored time.Time
+	elem   *list.Element
 }
 
 func newResponseCache(max int, now func() time.Time) *responseCache {
@@ -53,9 +56,12 @@ func (c *responseCache) get(key string) ([]byte, bool) {
 		c.removeLocked(entry)
 		return nil, false
 	}
+	out, ok := adjustCachedTTL(entry.wire, c.now().Sub(entry.stored))
+	if !ok {
+		c.removeLocked(entry)
+		return nil, false
+	}
 	c.order.MoveToFront(entry.elem)
-	out := make([]byte, len(entry.wire))
-	copy(out, entry.wire)
 	return out, true
 }
 
@@ -65,10 +71,12 @@ func (c *responseCache) add(key string, wire []byte, ttl time.Duration) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	exp := c.now().Add(ttl)
+	now := c.now()
+	exp := now.Add(ttl)
 	if entry, ok := c.items[key]; ok {
 		entry.wire = append(entry.wire[:0], wire...)
 		entry.exp = exp
+		entry.stored = now
 		c.order.MoveToFront(entry.elem)
 		return
 	}
@@ -77,9 +85,10 @@ func (c *responseCache) add(key string, wire []byte, ttl time.Duration) {
 		c.removeLocked(oldest)
 	}
 	entry := &cacheEntry{
-		key:  key,
-		wire: append([]byte(nil), wire...),
-		exp:  exp,
+		key:    key,
+		wire:   append([]byte(nil), wire...),
+		exp:    exp,
+		stored: now,
 	}
 	entry.elem = c.order.PushFront(entry)
 	c.items[key] = entry
@@ -93,6 +102,47 @@ func (c *responseCache) flush() {
 	defer c.mu.Unlock()
 	c.items = make(map[string]*cacheEntry, c.max)
 	c.order.Init()
+}
+
+// adjustCachedTTL copies wire and subtracts elapsed time from every record
+// TTL except OPT. A record whose TTL has reached zero makes the whole answer
+// a miss. Elapsed time under one second leaves the bytes unchanged.
+func adjustCachedTTL(wire []byte, elapsed time.Duration) ([]byte, bool) {
+	if len(wire) < 12 {
+		return nil, false
+	}
+	out := make([]byte, len(wire))
+	copy(out, wire)
+	seconds := uint32(elapsed / time.Second)
+	if seconds == 0 {
+		return out, true
+	}
+	msg := new(dns.Msg)
+	if err := msg.Unpack(out); err != nil {
+		return nil, false
+	}
+	if !decrementTTLs(msg.Answer, seconds) || !decrementTTLs(msg.Ns, seconds) || !decrementTTLs(msg.Extra, seconds) {
+		return nil, false
+	}
+	packed, err := msg.Pack()
+	if err != nil || len(packed) < 12 {
+		return nil, false
+	}
+	return packed, true
+}
+
+func decrementTTLs(rrs []dns.RR, seconds uint32) bool {
+	for _, rr := range rrs {
+		if rr == nil || rr.Header() == nil || rr.Header().Rrtype == dns.TypeOPT {
+			continue
+		}
+		ttl := rr.Header().Ttl
+		if ttl <= seconds {
+			return false
+		}
+		rr.Header().Ttl = ttl - seconds
+	}
+	return true
 }
 
 func (c *responseCache) removeLocked(entry *cacheEntry) {

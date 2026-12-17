@@ -612,9 +612,13 @@ but advertises `h2` and `http/1.1`. Ordinary HTTP, and gRPC requests that do
 not present a configured user id, are reverse-proxied to `fallback.addr`
 (a local decoy) with no `grpc-status` header. A request that does present one
 is still Spaceship gRPC. Leave `fallback` unset to keep `grpc.Server.Serve`,
-which is the path measured in the benchmarks below. The decoy path uses
-`ServeHTTP` after one TLS handshake, so it is the one to use when a probe
-must see a normal site, not when the goal is the native throughput number. Clients set `"tls": true` and may select a
+which is the path measured in the benchmarks above. The decoy path uses
+`ServeHTTP` after one TLS handshake and advertises the same
+`MaxConcurrentStreams` (4096) as that native server. It does not add an HTTP
+idle timeout, so a mux pool is reaped by the same keepalive as `grpc.Serve`.
+The published throughput numbers are the native path; this change does not
+re-measure them. The decoy keeps the caller's `Host` header. Use `fallback`
+when a probe must see a normal site. Clients set `"tls": true` and may select a
 uTLS ClientHello with `tls_fingerprint`: `chrome` (default when TLS is on and
 the field is omitted), `firefox`, `safari`, `edge`, `ios`, `randomized`, or
 `none` / `golang` for Go's standard `crypto/tls`.

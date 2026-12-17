@@ -37,6 +37,9 @@ type Launcher struct {
 	blockIPv6DNS bool
 	tunEmbedded  bool
 	tunSess      *tunSession
+	// dnsSplit is the resolver shared by listen_dns and every TUN, including
+	// one attached later with ServeTUN. Nil keeps tunnel-only DNS.
+	dnsSplit *dns.SplitExchanger
 
 	forceExitTimeout time.Duration
 	forceExitMu      sync.Mutex
@@ -168,6 +171,9 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		if err != nil {
 			return fmt.Errorf("configure split dns: %w", err)
 		}
+		l.tunMu.Lock()
+		l.dnsSplit = split
+		l.tunMu.Unlock()
 	}
 
 	// Create the Linux gVisor TUN frontend before starting the other listeners so

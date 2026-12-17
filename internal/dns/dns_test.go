@@ -63,7 +63,7 @@ func TestLegacyCapabilityCacheExpiresAfterUpgrade(t *testing.T) {
 	}
 	probes, legacyCalls := 0, 0
 	upgraded := false
-	s.exchanger = fakeWireExchanger{exchange: func(_ context.Context, wire []byte, _ proto.Network, _ bool) ([]byte, error) {
+	inner := fakeWireExchanger{exchange: func(_ context.Context, wire []byte, _ proto.Network, _ bool) ([]byte, error) {
 		probes++
 		if !upgraded {
 			return nil, status.Error(codes.Unimplemented, "old server")
@@ -74,10 +74,12 @@ func TestLegacyCapabilityCacheExpiresAfterUpgrade(t *testing.T) {
 		}
 		return new(mdns.Msg).SetReply(query).Pack()
 	}}
-	s.legacy = fakeLegacyResolver{resolve: func(context.Context, *mdns.Msg, bool) ([]mdns.RR, int, error) {
+	legacy := fakeLegacyResolver{resolve: func(context.Context, *mdns.Msg, bool) ([]mdns.RR, int, error) {
 		legacyCalls++
 		return nil, mdns.RcodeSuccess, nil
 	}}
+	wrapped := newLegacyFallbackExchanger(inner, legacy).(*legacyFallbackExchanger)
+	s.exchanger = wrapped
 	query := new(mdns.Msg).SetQuestion("example.com.", mdns.TypeA)
 	for range 10 {
 		s.ServeDNS(new(responseRecorder), query)
@@ -86,7 +88,7 @@ func TestLegacyCapabilityCacheExpiresAfterUpgrade(t *testing.T) {
 		t.Fatalf("probes=%d legacy=%d", probes, legacyCalls)
 	}
 	upgraded = true
-	s.legacyUntil.Store(time.Now().Add(-time.Second).UnixNano())
+	wrapped.until.Store(time.Now().Add(-time.Second).UnixNano())
 	s.ServeDNS(new(responseRecorder), query)
 	if probes != 2 || legacyCalls != 10 {
 		t.Fatal("capability cache masked server upgrade")
@@ -263,7 +265,9 @@ func TestServeDNSFallsBackToLegacyResolveOnOlderServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.exchanger = fakeWireExchanger{exchange: func(
+	var gotBlock bool
+	var gotQuestion mdns.Question
+	s.exchanger = newLegacyFallbackExchanger(fakeWireExchanger{exchange: func(
 		context.Context,
 		[]byte,
 		proto.Network,
@@ -272,10 +276,7 @@ func TestServeDNSFallsBackToLegacyResolveOnOlderServer(t *testing.T) {
 		// Wrapped the way the RPC client wraps it.
 		return nil, fmt.Errorf("rpc dns exchange: %w",
 			status.Error(codes.Unimplemented, "unknown method DnsExchange"))
-	}}
-	var gotBlock bool
-	var gotQuestion mdns.Question
-	s.legacy = fakeLegacyResolver{resolve: func(
+	}}, fakeLegacyResolver{resolve: func(
 		_ context.Context,
 		query *mdns.Msg,
 		blockIPv6 bool,
@@ -291,7 +292,7 @@ func TestServeDNSFallsBackToLegacyResolveOnOlderServer(t *testing.T) {
 			},
 			A: net.IPv4(192, 0, 2, 1),
 		}}, mdns.RcodeSuccess, nil
-	}}
+	}})
 
 	query := new(mdns.Msg)
 	query.SetQuestion("example.com.", mdns.TypeA)
@@ -317,7 +318,7 @@ func TestServeDNSDoesNotFallBackOnOtherRPCErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.exchanger = fakeWireExchanger{exchange: func(
+	s.exchanger = newLegacyFallbackExchanger(fakeWireExchanger{exchange: func(
 		context.Context,
 		[]byte,
 		proto.Network,
@@ -325,15 +326,14 @@ func TestServeDNSDoesNotFallBackOnOtherRPCErrors(t *testing.T) {
 	) ([]byte, error) {
 		return nil, fmt.Errorf("rpc dns exchange: %w",
 			status.Error(codes.ResourceExhausted, "dns: exchange capacity exhausted"))
-	}}
-	s.legacy = fakeLegacyResolver{resolve: func(
+	}}, fakeLegacyResolver{resolve: func(
 		context.Context,
 		*mdns.Msg,
 		bool,
 	) ([]mdns.RR, int, error) {
 		t.Fatal("legacy resolve must only serve servers without DnsExchange")
 		return nil, 0, nil
-	}}
+	}})
 
 	query := new(mdns.Msg)
 	query.SetQuestion("example.com.", mdns.TypeA)
@@ -350,21 +350,20 @@ func TestServeDNSLegacyFailureReturnsServfail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.exchanger = fakeWireExchanger{exchange: func(
+	s.exchanger = newLegacyFallbackExchanger(fakeWireExchanger{exchange: func(
 		context.Context,
 		[]byte,
 		proto.Network,
 		bool,
 	) ([]byte, error) {
 		return nil, status.Error(codes.Unimplemented, "unknown method DnsExchange")
-	}}
-	s.legacy = fakeLegacyResolver{resolve: func(
+	}}, fakeLegacyResolver{resolve: func(
 		context.Context,
 		*mdns.Msg,
 		bool,
 	) ([]mdns.RR, int, error) {
 		return nil, mdns.RcodeServerFailure, errors.New("rpc dns: unavailable")
-	}}
+	}})
 
 	query := new(mdns.Msg)
 	query.SetQuestion("example.com.", mdns.TypeA)

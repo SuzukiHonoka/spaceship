@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
@@ -38,6 +39,11 @@ type Server struct {
 	outerTLS  *tls.Config
 	fallback  *config.Fallback
 	matchUser func(string) bool
+	// servicePrefix is the gRPC path registered for this process, captured
+	// when the server is built so a later SetServiceName cannot retarget it.
+	servicePrefix string
+	// fallbackHandshakes counts TLS handshakes currently in flight.
+	fallbackHandshakes atomic.Int32
 }
 
 func buildTLSConfig(certFile, keyFile string) (*tls.Config, error) {
@@ -139,9 +145,10 @@ func NewServer(
 		proxyHandshakeTimeout: time.Duration(
 			serverOptions.proxySessions.HandshakeTimeoutSeconds,
 		) * time.Second,
-		outerTLS:  outerTLS,
-		fallback:  serverOptions.fallback,
-		matchUser: matchMap.Match,
+		outerTLS:      outerTLS,
+		fallback:      serverOptions.fallback,
+		matchUser:     matchMap.Match,
+		servicePrefix: "/" + rpc.GetServiceName(),
 	}
 
 	// Use dynamic proxy server registration for configurable service names

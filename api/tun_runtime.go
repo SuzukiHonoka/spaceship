@@ -31,6 +31,7 @@ func (l *Launcher) clearRunState() {
 	l.tunMu.Lock()
 	l.runCtx = nil
 	l.tunEmbedded = false
+	l.dnsSplit = nil
 	l.tunMu.Unlock()
 }
 
@@ -60,6 +61,7 @@ func (l *Launcher) ServeTUN(raw *client.TUN) error {
 	}
 	ctx := l.runCtx
 	blockIPv6 := l.blockIPv6DNS
+	split := l.dnsSplit
 	if ctx == nil {
 		l.tunMu.Unlock()
 		return errors.New("tun: client is not running")
@@ -76,6 +78,9 @@ func (l *Launcher) ServeTUN(raw *client.TUN) error {
 	service, err := tun.New(ctx, cfg)
 	if err != nil {
 		return err
+	}
+	if split != nil {
+		service.SetExchanger(split)
 	}
 
 	l.tunMu.Lock()

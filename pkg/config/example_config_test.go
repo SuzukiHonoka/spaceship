@@ -3,9 +3,38 @@ package config
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
+	rpcClient "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
 )
 
 func TestExampleConfigs(t *testing.T) {
+	buffer := transport.GetBufferSize()
+	idle := transport.GetIdleTimeout()
+	network := transport.GetNetwork()
+	ipv4 := transport.PreferIPv4()
+	mark := transport.BypassMark()
+	resolver := transport.OutboundResolver()
+	service := rpc.GetServiceName()
+	pool := rpcClient.GetPoolPolicy()
+	t.Cleanup(func() {
+		transport.SetBufferSize(uint16(buffer / 1024))
+		transport.SetIdleTimeout(idle)
+		transport.SetNetwork(network)
+		if ipv4 {
+			transport.DisableIPv6()
+		} else {
+			transport.EnableIPv6()
+		}
+		transport.SetBypassMark(mark)
+		transport.SetOutboundResolver(resolver)
+		rpc.SetServiceName(service)
+		rpcClient.SetPoolPolicy(pool)
+		_ = router.SetRoutes(router.Routes{router.CloneRoute(router.RouteClientDefault)})
+	})
+
 	client := loadExample(t, filepath.Join("..", "..", "config-client-example.json"))
 	if client.Role != RoleClient {
 		t.Fatalf("client role = %q", client.Role)
