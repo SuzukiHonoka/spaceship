@@ -227,7 +227,7 @@ func addToPrefix(prefix netip.Prefix, offset uint64) (netip.Addr, bool) {
 	carry := offset
 	for i := 15; i >= 0 && carry > 0; i-- {
 		sum := uint64(raw[i]) + (carry & 0xff)
-		raw[i] = byte(sum)
+		raw[i] = byte(sum & 0xff) // #nosec G115 -- masked to low byte
 		carry = (carry >> 8) + (sum >> 8)
 	}
 	if carry != 0 {
@@ -331,7 +331,7 @@ func (e *FakeIPExchanger) address(query *dns.Msg, addr netip.Addr) ([]byte, erro
 	hdr := dns.RR_Header{
 		Name:  query.Question[0].Name,
 		Class: dns.ClassINET,
-		Ttl:   uint32(e.policy.TTL / time.Second),
+		Ttl:   uint32(e.policy.TTL / time.Second), // #nosec G115 -- policy.TTL is clamped to [1s, 5s]
 	}
 	if addr.Is4() {
 		hdr.Rrtype = dns.TypeA

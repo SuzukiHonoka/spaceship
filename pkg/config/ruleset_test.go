@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -38,7 +39,7 @@ func TestRuleSetApplyLoadsTextFile(t *testing.T) {
 	}
 	cfg, err := NewFromString(`{
 		"role":"client","log":"skip","uuid":"u","ipv6":true,
-		"rule_sets":{"web":{"format":"text","type":"domain","path":"` + path + `"}},
+		"rule_sets":{"web":{"format":"text","type":"domain","path":` + strconv.Quote(path) + `}},
 		"route":[
 			{"name":"web","dst":"direct","rule_set":"web"},
 			{"dst":"block","type":"default"}
@@ -66,7 +67,7 @@ func TestRuleSetDownloadOutboundKeepsCase(t *testing.T) {
 		"role":"client","log":"skip","uuid":"u","ipv6":true,"buffer":128,"path":"rejected",
 		"outbounds":{"US-West":{"server_addr":"127.0.0.1:1","uuid":"11111111-2222-3333-4444-555555555555"}},
 		"default_outbound":"US-West",
-		"rule_sets":{"web":{"type":"domain","path":"` + path + `","download_outbound":"nope"}},
+		"rule_sets":{"web":{"type":"domain","path":` + strconv.Quote(path) + `,"download_outbound":"nope"}},
 		"route":[{"dst":"US-West","rule_set":"web"},{"dst":"block","type":"default"}]
 	}`)
 	if err != nil {
@@ -88,7 +89,7 @@ func TestRuleSetDownloadOutboundKeepsCase(t *testing.T) {
 		"role":"client","log":"skip","uuid":"u","ipv6":true,
 		"outbounds":{"US-West":{"server_addr":"127.0.0.1:1","uuid":"11111111-2222-3333-4444-555555555555"}},
 		"default_outbound":"US-West",
-		"rule_sets":{"web":{"type":"domain","path":"` + path + `","download_outbound":"US-West"}},
+		"rule_sets":{"web":{"type":"domain","path":` + strconv.Quote(path) + `,"download_outbound":"US-West"}},
 		"route":[{"dst":"US-West","rule_set":"web"},{"dst":"block","type":"default"}]
 	}`)
 	if err != nil {

@@ -107,8 +107,8 @@ func quicConnectionDetail(p *quictransport.Pool) []ConnectionDetail {
 	if st.Connected {
 		d.ConnectivityState = "READY"
 		d.HealthStatus = "healthy"
-		d.Load = uint32(min(st.ActiveStreams, int64(^uint32(0))))
 		if st.ActiveStreams > 0 {
+			d.Load = uint32(min(st.ActiveStreams, int64(^uint32(0)))) // #nosec G115 -- bounded to (0, MaxUint32]
 			d.Status = "active"
 		}
 		d.AgeSeconds = int64(st.Age / time.Second)

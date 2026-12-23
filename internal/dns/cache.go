@@ -2,6 +2,7 @@ package dns
 
 import (
 	"container/list"
+	"math"
 	"sync"
 	"time"
 
@@ -118,7 +119,11 @@ func adjustCachedTTL(wire []byte, elapsed time.Duration) ([]byte, bool) {
 	if elapsed < time.Second {
 		return out, true
 	}
-	seconds := uint32(elapsed / time.Second)
+	sec := elapsed / time.Second
+	if sec > math.MaxUint32 {
+		return nil, false
+	}
+	seconds := uint32(sec) // #nosec G115 -- bounded to [1, math.MaxUint32]
 	msg := new(dns.Msg)
 	if err := msg.Unpack(out); err != nil {
 		return nil, false

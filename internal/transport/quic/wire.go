@@ -201,11 +201,11 @@ func (fw *frameWriter) writeMessage(m any) error {
 	}
 	defer data.Free()
 	n := data.Len()
-	if n > rpc.MaxMessageSize {
+	if n < 0 || n > rpc.MaxMessageSize {
 		return status.Errorf(codes.ResourceExhausted, "quic: message of %d bytes exceeds %d", n, rpc.MaxMessageSize)
 	}
 	var hdr [9]byte
-	h := quicvarint.Append(append(hdr[:0], frameMessage), uint64(n))
+	h := quicvarint.Append(append(hdr[:0], frameMessage), uint64(n)) // #nosec G115 -- n is checked in [0, MaxMessageSize]
 	fw.lock()
 	defer fw.unlock()
 	if len(data) == 1 && n <= 2048 {
@@ -262,7 +262,7 @@ func toStatus(err error) error {
 	var se *qgo.StreamError
 	if errors.As(err, &se) {
 		if se.ErrorCode >= streamErrBase && se.ErrorCode <= streamCode(codes.Unauthenticated) {
-			c := codes.Code(se.ErrorCode - streamErrBase)
+			c := codes.Code(se.ErrorCode - streamErrBase) // #nosec G115 -- bounded to [0, codes.Unauthenticated]
 			if c == codes.OK {
 				return io.EOF
 			}

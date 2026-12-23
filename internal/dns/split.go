@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"strconv"
 	"strings"
@@ -109,8 +110,7 @@ func (s *SplitExchanger) Exchange(ctx context.Context, wireQuery []byte, network
 		if wire, hit := s.cache.get(key); hit {
 			// Stub resolvers drop a reply whose ID is not the one they just sent.
 			if len(wire) >= 12 {
-				wire[0] = byte(query.Id >> 8)
-				wire[1] = byte(query.Id)
+				binary.BigEndian.PutUint16(wire[:2], query.Id)
 				return wire, nil
 			}
 		}

@@ -581,7 +581,7 @@ func (c *MixedConfig) Apply() error {
 		poolPolicy = rpcClient.PoolPolicy{
 			DisableDegradationDetection: c.Pool.DisableDegradationDetection,
 			MaxConnAge:                  time.Duration(c.Pool.MaxConnAge) * time.Second,
-			MaxConnBytes:                uint64(c.Pool.MaxConnBytesMiB) * 1024 * 1024,
+			MaxConnBytes:                uint64(max(0, c.Pool.MaxConnBytesMiB)) * 1024 * 1024, // #nosec G115 -- validated in [0, maxPoolConnBytesMiB]
 			DrainTimeout:                time.Duration(c.Pool.DrainTimeout) * time.Second,
 		}
 	}

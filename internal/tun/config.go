@@ -542,7 +542,7 @@ func addMasked(base netip.Addr, offset uint64) (netip.Addr, bool) {
 	carry := offset
 	for i := 15; i >= 0 && carry > 0; i-- {
 		sum := uint64(raw[i]) + (carry & 0xff)
-		raw[i] = byte(sum)
+		raw[i] = byte(sum & 0xff) // #nosec G115 -- masked to low byte
 		carry = (carry >> 8) + (sum >> 8)
 	}
 	if carry != 0 {

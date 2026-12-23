@@ -237,8 +237,8 @@ func GetConnectionSummary() (total, active int, currentLoad uint32) {
 				total++
 				if st.ActiveStreams > 0 {
 					active++
+					currentLoad += uint32(min(st.ActiveStreams, int64(^uint32(0)))) // #nosec G115 -- bounded to (0, MaxUint32]
 				}
-				currentLoad += uint32(min(st.ActiveStreams, int64(^uint32(0))))
 			}
 			continue
 		}

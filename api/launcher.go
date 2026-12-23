@@ -196,7 +196,7 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 				policy = client.PoolPolicy{
 					DisableDegradationDetection: spec.Pool.DisableDegradationDetection,
 					MaxConnAge:                  time.Duration(spec.Pool.MaxConnAge) * time.Second,
-					MaxConnBytes:                uint64(spec.Pool.MaxConnBytesMiB) * 1024 * 1024,
+					MaxConnBytes:                uint64(max(0, spec.Pool.MaxConnBytesMiB)) * 1024 * 1024, // #nosec G115 -- validated in [0, maxPoolConnBytesMiB]
 					DrainTimeout:                time.Duration(spec.Pool.DrainTimeout) * time.Second,
 				}
 			}

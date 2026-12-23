@@ -44,7 +44,7 @@ func (d *Direct) DialPacketSession(
 	}
 
 	lc := transport.NewOutboundListenConfig()
-	pc, err := lc.ListenPacket(ctx, family, ":0")
+	pc, err := lc.ListenPacket(ctx, family, ":0") // #nosec G102 -- outbound ephemeral UDP socket for RFC 4787 NAT session
 	if err != nil {
 		return nil, fmt.Errorf("direct: listen %s packet session: %w", family, err)
 	}
