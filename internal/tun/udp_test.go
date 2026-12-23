@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
 	"strings"
@@ -31,16 +32,12 @@ func TestUDPAdmissionIsOneSessionPerTuple(t *testing.T) {
 		udpSessionSlots: make(chan struct{}, 4),
 	}
 	tuple1 := stack.TransportEndpointID{
-		RemoteAddress: tcpip.AddrFrom4([4]byte{10, 0, 0, 1}),
-		RemotePort:    1,
-		LocalAddress:  tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
-		LocalPort:     2,
+		Remote: netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 1),
+		Local:  netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 2}), 2),
 	}
 	tuple2 := stack.TransportEndpointID{
-		RemoteAddress: tcpip.AddrFrom4([4]byte{10, 0, 0, 1}),
-		RemotePort:    1,
-		LocalAddress:  tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
-		LocalPort:     3,
+		Remote: netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 1),
+		Local:  netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 2}), 3),
 	}
 	first, ok := service.admitUDPSession(tuple1)
 	if !ok || first == nil {
@@ -96,8 +93,7 @@ func TestProxyUDPRejectsRouteThatCannotCarryUDP(t *testing.T) {
 	defer func() { _ = peer.Close() }()
 
 	id := stack.TransportEndpointID{
-		LocalAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 20}),
-		LocalPort:    443,
+		Local: netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 20}), 443),
 	}
 	err := service.proxyUDP(newTestUDPSession(t), pipeTUNSide(conn), id, nil)
 	if err == nil || !strings.Contains(err.Error(), "does not support UDP") {
@@ -122,8 +118,7 @@ func TestProxyUDPReportsRouteLookupFailure(t *testing.T) {
 	defer func() { _ = peer.Close() }()
 
 	id := stack.TransportEndpointID{
-		LocalAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 20}),
-		LocalPort:    443,
+		Local: netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 20}), 443),
 	}
 	if err := service.proxyUDP(newTestUDPSession(t), pipeTUNSide(conn), id, nil); !errors.Is(err, wantErr) {
 		t.Fatalf("proxyUDP() error = %v, want wrapping %v", err, wantErr)
@@ -137,7 +132,7 @@ func TestUDPForwarderCreatesOneSessionPerTuple(t *testing.T) {
 		return route, nil
 	})
 
-	conn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 20}), 443, ipv4.ProtocolNumber)
+	conn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 20}), 443, ipv4.ProtocolNumber)
 	if err := exchangeUDP(conn, "one!"); err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +151,7 @@ func TestUDPForwarderCreatesOneSessionPerTuple(t *testing.T) {
 		t.Fatal("route did not record a dial")
 	}
 
-	other := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 21}), 443, ipv4.ProtocolNumber)
+	other := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 21}), 443, ipv4.ProtocolNumber)
 	if err := exchangeUDP(other, "ping"); err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +170,7 @@ func TestUDPForwarderRoutesIPv6(t *testing.T) {
 		return route, nil
 	})
 
-	addr := tcpip.AddrFrom16([16]byte{
+	addr := netip.AddrFrom16([16]byte{
 		0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0x20,
 	})
@@ -203,7 +198,7 @@ func TestUDPSessionExpiresWhenIdle(t *testing.T) {
 		return route, nil
 	})
 
-	conn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 30}), 9, ipv4.ProtocolNumber)
+	conn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 30}), 9, ipv4.ProtocolNumber)
 	if err := exchangeUDP(conn, "ping"); err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +225,7 @@ func TestUDPSessionClosesOnShutdown(t *testing.T) {
 		return route, nil
 	})
 
-	conn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 31}), 9, ipv4.ProtocolNumber)
+	conn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 31}), 9, ipv4.ProtocolNumber)
 	writeDone := make(chan error, 1)
 	go func() {
 		_, err := conn.Write([]byte("ping"))
@@ -280,7 +275,7 @@ func TestUDPSessionsLeaveTCPShareFree(t *testing.T) {
 	})
 
 	for port := uint16(1); port <= 4; port++ {
-		conn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 70}), port, ipv4.ProtocolNumber)
+		conn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 70}), port, ipv4.ProtocolNumber)
 		if err := exchangeUDP(conn, "ping"); err != nil {
 			t.Fatalf("UDP session %d: %v", port, err)
 		}
@@ -296,7 +291,7 @@ func TestUDPSessionsLeaveTCPShareFree(t *testing.T) {
 	}
 
 	for i := range 2 {
-		conn := dialPeerTCP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 20}), 443)
+		conn := dialPeerTCP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 20}), 443)
 		if err := writeAll(conn, []byte("ping")); err != nil {
 			t.Fatalf("TCP %d write: %v", i, err)
 		}
@@ -320,7 +315,7 @@ func TestUDPReplacesLeastRecentlyActiveSession(t *testing.T) {
 	service.setResolveRoute(func(string) (transport.Transport, error) {
 		return route, nil
 	})
-	target := tcpip.AddrFrom4([4]byte{198, 51, 100, 71})
+	target := netip.AddrFrom4([4]byte{198, 51, 100, 71})
 
 	first := dialPeerUDP(t, peer, peerNIC, target, 1, ipv4.ProtocolNumber)
 	if err := exchangeUDP(first, "one!"); err != nil {
@@ -364,7 +359,7 @@ func TestUDPReplacementReleasesSlotsExactlyOnce(t *testing.T) {
 		return route, nil
 	})
 	for port := uint16(1); port <= 8; port++ {
-		conn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 72}), port, ipv4.ProtocolNumber)
+		conn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 72}), port, ipv4.ProtocolNumber)
 		if err := exchangeUDP(conn, "ping"); err != nil {
 			t.Fatalf("UDP session %d: %v", port, err)
 		}
@@ -408,7 +403,7 @@ func TestUDPRefusedWhenTCPHoldsEverySlot(t *testing.T) {
 		return udpRoute, nil
 	})
 
-	conn := dialPeerTCP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 20}), 443)
+	conn := dialPeerTCP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 20}), 443)
 	if err := writeAll(conn, []byte("ping")); err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +412,7 @@ func TestUDPRefusedWhenTCPHoldsEverySlot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	udpConn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 73}), 9, ipv4.ProtocolNumber)
+	udpConn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 73}), 9, ipv4.ProtocolNumber)
 	if _, err := udpConn.Write([]byte("extra")); err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +439,7 @@ func TestIdleUDPSessionHoldsNoDatagramBuffer(t *testing.T) {
 	service.setResolveRoute(func(string) (transport.Transport, error) {
 		return route, nil
 	})
-	target := tcpip.AddrFrom4([4]byte{198, 51, 100, 74})
+	target := netip.AddrFrom4([4]byte{198, 51, 100, 74})
 
 	// Warm the pool and one-time stack state outside the measurement.
 	warm := dialPeerUDP(t, peer, peerNIC, target, 1, ipv4.ProtocolNumber)
@@ -478,7 +473,7 @@ func TestUDPCarriesDatagramLargerThanMTU(t *testing.T) {
 			service.setResolveRoute(func(string) (transport.Transport, error) {
 				return route, nil
 			})
-			conn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 75}), 9, ipv4.ProtocolNumber)
+			conn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 75}), 9, ipv4.ProtocolNumber)
 			payload := strings.Repeat("0123456789abcdef", 500)
 			if err := exchangeUDP(conn, payload); err != nil {
 				t.Fatalf("%d-byte datagram: %v", len(payload), err)
@@ -505,14 +500,14 @@ func hasUDPSessionTo(service *Service, port uint16) bool {
 	service.udpMu.Lock()
 	defer service.udpMu.Unlock()
 	for key := range service.udpFlows {
-		if key.LocalPort == port {
+		if key.Local.Port() == port {
 			return true
 		}
 	}
 	return false
 }
 
-func dialPeerTCP(t *testing.T, peer *stack.Stack, peerNIC tcpip.NICID, addr tcpip.Address, port uint16) net.Conn {
+func dialPeerTCP(t *testing.T, peer *stack.Stack, peerNIC tcpip.NICID, addr netip.Addr, port uint16) net.Conn {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -535,7 +530,7 @@ func TestUDPRouteFailureReleasesConnectionSlot(t *testing.T) {
 		return route, nil
 	})
 
-	conn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 50}), 9, ipv4.ProtocolNumber)
+	conn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 50}), 9, ipv4.ProtocolNumber)
 	if _, err := conn.Write([]byte("ping")); err != nil {
 		t.Fatal(err)
 	}
@@ -592,7 +587,7 @@ func TestDNSHijackOwnsPort53WhileOtherUDPIsProxied(t *testing.T) {
 	}})
 
 	query := dnsQueryWire(t, "known.test.", 7)
-	dnsConn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{192, 0, 2, 53}), 53, ipv4.ProtocolNumber)
+	dnsConn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{192, 0, 2, 53}), 53, ipv4.ProtocolNumber)
 	if _, err := dnsConn.Write(query); err != nil {
 		t.Fatal(err)
 	}
@@ -607,7 +602,7 @@ func TestDNSHijackOwnsPort53WhileOtherUDPIsProxied(t *testing.T) {
 		t.Fatalf("general route calls after DNS = %d, want 0", got)
 	}
 
-	other := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 60}), 443, ipv4.ProtocolNumber)
+	other := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 60}), 443, ipv4.ProtocolNumber)
 	if err := exchangeUDP(other, "ping"); err != nil {
 		t.Fatal(err)
 	}
@@ -628,7 +623,7 @@ func TestUDPPort53IsProxiedWhenHijackDisabled(t *testing.T) {
 		return nil, errors.New("dns hijack must not own port 53 when it is disabled")
 	}})
 
-	conn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{192, 0, 2, 53}), 53, ipv4.ProtocolNumber)
+	conn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{192, 0, 2, 53}), 53, ipv4.ProtocolNumber)
 	if err := exchangeUDP(conn, "ping"); err != nil {
 		t.Fatal(err)
 	}
@@ -646,7 +641,7 @@ func dialPeerUDP(
 	t *testing.T,
 	peer *stack.Stack,
 	peerNIC tcpip.NICID,
-	addr tcpip.Address,
+	addr netip.Addr,
 	port uint16,
 	network tcpip.NetworkProtocolNumber,
 ) net.Conn {
@@ -956,7 +951,7 @@ func TestUDPForwarderAccountsGlobalStats(t *testing.T) {
 	})
 
 	beforeTx, beforeRx := transport.GlobalStats.Total()
-	conn := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 51, 100, 99}), 443, ipv4.ProtocolNumber)
+	conn := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 51, 100, 99}), 443, ipv4.ProtocolNumber)
 	const payload = "stats-accounted-datagram"
 	if err := exchangeUDP(conn, payload); err != nil {
 		t.Fatal(err)

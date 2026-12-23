@@ -2,6 +2,7 @@ package tun
 
 import (
 	"errors"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -80,8 +81,8 @@ func buildMinimalIPv4Packet(dst [4]byte) []byte {
 		TotalLength: header.IPv4MinimumSize,
 		TTL:         64,
 		Protocol:    uint8(header.UDPProtocolNumber),
-		SrcAddr:     tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
-		DstAddr:     tcpip.AddrFrom4(dst),
+		SrcAddr:     netip.AddrFrom4([4]byte{10, 0, 0, 2}),
+		DstAddr:     netip.AddrFrom4(dst),
 	})
 	return b
 }
@@ -93,8 +94,8 @@ func buildMinimalIPv6Packet(dst [16]byte) []byte {
 		PayloadLength:     0,
 		TransportProtocol: header.UDPProtocolNumber,
 		HopLimit:          64,
-		SrcAddr:           tcpip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}),
-		DstAddr:           tcpip.AddrFrom16(dst),
+		SrcAddr:           netip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}),
+		DstAddr:           netip.AddrFrom16(dst),
 	})
 	return b
 }

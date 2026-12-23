@@ -299,23 +299,19 @@ func (s *Service) ResetNetwork() {
 	}
 }
 
-// isDNSHijackDestination reports whether packets addressed to (addr, port)
+// isDNSHijackDestination reports whether packets addressed to ap
 // should be intercepted by the authenticated DNS RPC when DNS hijacking is on.
-func (s *Service) isDNSHijackDestination(addr tcpip.Address, port uint16) bool {
+func (s *Service) isDNSHijackDestination(ap netip.AddrPort) bool {
 	if !s.cfg.DNS.Enabled {
 		return false
 	}
-	if port == 53 {
+	if ap.Port() == 53 {
 		return true
 	}
-	if len(s.cfg.DNS.Addresses) == 0 {
+	if len(s.cfg.DNS.Addresses) == 0 || !ap.Addr().IsValid() {
 		return false
 	}
-	ip, ok := netip.AddrFromSlice(addr.AsSlice())
-	if !ok {
-		return false
-	}
-	return slices.Contains(s.cfg.DNS.Addresses, ip.Unmap())
+	return slices.Contains(s.cfg.DNS.Addresses, ap.Addr().Unmap())
 }
 
 // Run blocks until ctx is canceled or the underlying link endpoint fails.

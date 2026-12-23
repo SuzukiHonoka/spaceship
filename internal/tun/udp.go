@@ -69,7 +69,7 @@ func (s *Service) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packe
 	if pkt == nil {
 		return false
 	}
-	if s.isDNSHijackDestination(id.LocalAddress, id.LocalPort) {
+	if s.isDNSHijackDestination(id.Local) {
 		return s.handleUDPDNSPacket(id, pkt)
 	}
 	return s.handleGeneralUDPPacket(id, pkt)
@@ -84,7 +84,7 @@ func (s *Service) handleGeneralUDPPacket(id stack.TransportEndpointID, pkt *stac
 	if pkt == nil {
 		return false
 	}
-	destination, err := endpointAddress(id.LocalAddress, id.LocalPort)
+	destination, err := endpointAddress(id.Local)
 	if err != nil {
 		return false
 	}
@@ -445,7 +445,7 @@ func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.Transpo
 	if route != nil {
 		defer utils.Close(route)
 	}
-	destination, err := endpointAddress(id.LocalAddress, id.LocalPort)
+	destination, err := endpointAddress(id.Local)
 	if err != nil {
 		return err
 	}
@@ -463,7 +463,7 @@ func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.Transpo
 		flowCtx, flow = transport.StartFlow(session.ctx, transport.FlowMeta{
 			Inbound: transport.InboundTUN,
 			Network: "udp",
-			Source:  endpointString(id.RemoteAddress, id.RemotePort),
+			Source:  endpointString(id.Remote),
 			Target:  destination.String(),
 		}, nil)
 	}

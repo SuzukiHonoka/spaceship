@@ -80,7 +80,7 @@ func dialTUNClient(t *testing.T, peer *stack.Stack, nic tcpip.NICID, port uint16
 	t.Helper()
 	conn, err := gonet.DialUDP(peer, &tcpip.FullAddress{
 		NIC:  nic,
-		Addr: tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
+		Addr: netip.AddrFrom4([4]byte{10, 0, 0, 2}),
 		Port: port,
 	}, nil, ipv4.ProtocolNumber)
 	if err != nil {

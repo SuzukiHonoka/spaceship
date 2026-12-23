@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"runtime"
 	"strings"
 	"sync"
@@ -222,7 +223,7 @@ func newLinkedService(t *testing.T, cfg Config) (*Service, *stack.Stack, tcpip.N
 		cfg,
 		ipv4.NewProtocol,
 		ipv4.ProtocolNumber,
-		tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
+		netip.AddrFrom4([4]byte{10, 0, 0, 2}),
 		24,
 		header.IPv4EmptySubnet,
 	)
@@ -235,7 +236,7 @@ func newLinkedIPv6Service(t *testing.T, cfg Config) (*Service, *stack.Stack, tcp
 		cfg,
 		ipv6.NewProtocol,
 		ipv6.ProtocolNumber,
-		tcpip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}),
+		netip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}),
 		64,
 		header.IPv6EmptySubnet,
 	)
@@ -246,9 +247,9 @@ func newLinkedServiceForProtocol(
 	cfg Config,
 	networkProtocol stack.NetworkProtocolFactory,
 	protocolNumber tcpip.NetworkProtocolNumber,
-	peerAddress tcpip.Address,
+	peerAddress netip.Addr,
 	prefixLen int,
-	defaultSubnet tcpip.Subnet,
+	defaultSubnet netip.Prefix,
 ) (*Service, *stack.Stack, tcpip.NICID) {
 	t.Helper()
 	cfg, err := NormalizeConfig(cfg)
@@ -284,11 +285,8 @@ func newLinkedServiceForProtocol(
 		t.Fatalf("peer CreateNIC: %s", err)
 	}
 	if err := peer.AddProtocolAddress(peerNIC, tcpip.ProtocolAddress{
-		Protocol: protocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   peerAddress,
-			PrefixLen: prefixLen,
-		},
+		Protocol:          protocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(peerAddress, prefixLen),
 	}, stack.AddressProperties{}); err != nil {
 		peer.Destroy()
 		_ = service.Close()
@@ -324,7 +322,7 @@ func TestTCPForwarderRoutesOriginalDestination(t *testing.T) {
 	defer cancel()
 	conn, err := gonet.DialContextTCP(ctx, peer, tcpip.FullAddress{
 		NIC:  peerNIC,
-		Addr: tcpip.AddrFrom4([4]byte{198, 51, 100, 20}),
+		Addr: netip.AddrFrom4([4]byte{198, 51, 100, 20}),
 		Port: 443,
 	}, ipv4.ProtocolNumber)
 	if err != nil {
@@ -366,7 +364,7 @@ func TestTCPForwarderRoutesIPv6OriginalDestination(t *testing.T) {
 	defer cancel()
 	conn, err := gonet.DialContextTCP(ctx, peer, tcpip.FullAddress{
 		NIC: peerNIC,
-		Addr: tcpip.AddrFrom16([16]byte{
+		Addr: netip.AddrFrom16([16]byte{
 			0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
 			0, 0, 0, 0, 0, 0, 0, 0x20,
 		}),
@@ -399,25 +397,23 @@ func TestTCPForwarderRoutesIPv6OriginalDestination(t *testing.T) {
 
 func TestEndpointAddressValidation(t *testing.T) {
 	tests := []struct {
-		name    string
-		address tcpip.Address
-		port    uint16
+		name string
+		ap   netip.AddrPort
 	}{
-		{name: "empty address", address: tcpip.Address{}, port: 443},
-		{name: "unspecified address", address: tcpip.AddrFrom4([4]byte{}), port: 443},
+		{name: "empty address", ap: netip.AddrPort{}},
+		{name: "unspecified address", ap: netip.AddrPortFrom(netip.AddrFrom4([4]byte{}), 443)},
 		{
-			name:    "multicast address",
-			address: tcpip.AddrFrom4([4]byte{224, 0, 0, 1}),
-			port:    443,
+			name: "multicast address",
+			ap:   netip.AddrPortFrom(netip.AddrFrom4([4]byte{224, 0, 0, 1}), 443),
 		},
 		{
-			name:    "zero port",
-			address: tcpip.AddrFrom4([4]byte{192, 0, 2, 10}),
+			name: "zero port",
+			ap:   netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 10}), 0),
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := endpointAddress(tt.address, tt.port); err == nil {
+			if _, err := endpointAddress(tt.ap); err == nil {
 				t.Fatal("endpointAddress accepted an invalid destination")
 			}
 		})
@@ -427,7 +423,7 @@ func TestEndpointAddressValidation(t *testing.T) {
 		0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0xff, 0xff, 192, 0, 2, 10,
 	}
-	got, err := endpointAddress(tcpip.AddrFrom16(mapped), 443)
+	got, err := endpointAddress(netip.AddrPortFrom(netip.AddrFrom16(mapped), 443))
 	if err != nil {
 		t.Fatalf("endpointAddress(IPv4-mapped) error = %v", err)
 	}
@@ -438,8 +434,7 @@ func TestEndpointAddressValidation(t *testing.T) {
 
 func TestProxyTCPErrorHandling(t *testing.T) {
 	id := stack.TransportEndpointID{
-		LocalAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 20}),
-		LocalPort:    443,
+		Local: netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 20}), 443),
 	}
 
 	t.Run("route lookup", func(t *testing.T) {
@@ -513,7 +508,7 @@ func TestTCPForwarderRejectsWhenConnectionLimitIsFull(t *testing.T) {
 	defer cancel()
 	conn, err := gonet.DialContextTCP(ctx, peer, tcpip.FullAddress{
 		NIC:  peerNIC,
-		Addr: tcpip.AddrFrom4([4]byte{198, 51, 100, 21}),
+		Addr: netip.AddrFrom4([4]byte{198, 51, 100, 21}),
 		Port: 443,
 	}, ipv4.ProtocolNumber)
 	if err == nil {
@@ -533,7 +528,7 @@ func TestCloseCancelsAndWaitsForActiveTCPFlow(t *testing.T) {
 	defer cancel()
 	conn, err := gonet.DialContextTCP(ctx, peer, tcpip.FullAddress{
 		NIC:  peerNIC,
-		Addr: tcpip.AddrFrom4([4]byte{198, 51, 100, 22}),
+		Addr: netip.AddrFrom4([4]byte{198, 51, 100, 22}),
 		Port: 443,
 	}, ipv4.ProtocolNumber)
 	if err != nil {
@@ -576,8 +571,7 @@ func TestShutdownAbortsEndpointRegisteredAfterInitialStackClose(t *testing.T) {
 		onAbort: service.flows.Done,
 	}
 	id := stack.TransportEndpointID{
-		LocalAddress: tcpip.AddrFrom4([4]byte{192, 0, 2, 53}),
-		LocalPort:    53,
+		Local: netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 53}), 53),
 	}
 	if err := netstack.RegisterTransportEndpoint(
 		[]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber},
@@ -899,7 +893,7 @@ func TestDNSHijackUsesRPCForTCPAndUDP(t *testing.T) {
 	}
 	target := tcpip.FullAddress{
 		NIC:  peerNIC,
-		Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 53}),
+		Addr: netip.AddrFrom4([4]byte{192, 0, 2, 53}),
 		Port: 53,
 	}
 

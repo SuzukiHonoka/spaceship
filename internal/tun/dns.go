@@ -20,7 +20,7 @@ import (
 // Queries are validated, bounded by MaxInFlight, exchanged asynchronously, and
 // written directly back through writeUDPBack.
 func (s *Service) handleUDPDNSPacket(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
-	if pkt == nil || !s.isDNSHijackDestination(id.LocalAddress, id.LocalPort) {
+	if pkt == nil || !s.isDNSHijackDestination(id.Local) {
 		return false
 	}
 	if s.stack == nil {
@@ -29,22 +29,26 @@ func (s *Service) handleUDPDNSPacket(id stack.TransportEndpointID, pkt *stack.Pa
 
 	wireQuery := pkt.Data().AsRange().ToSlice()
 	netProto := pkt.NetworkProtocolNumber
+	localAddr := id.Local.Addr().Unmap()
+	localPort := id.Local.Port()
+	remoteAddr := id.Remote.Addr().Unmap()
+	remotePort := id.Remote.Port()
 
 	query, rcode := validateDNSQuery(wireQuery)
 	if query == nil {
 		resp := packDNSFailure(wireQuery, nil, rcode)
-		_ = s.writeUDPBack(id.LocalAddress, id.LocalPort, id.RemoteAddress, id.RemotePort, netProto, resp)
+		_ = s.writeUDPBack(localAddr, localPort, remoteAddr, remotePort, netProto, resp)
 		return true
 	}
 	if !s.beginFlow() {
 		resp := packDNSFailure(wireQuery, query, dns.RcodeServerFailure)
-		_ = s.writeUDPBack(id.LocalAddress, id.LocalPort, id.RemoteAddress, id.RemotePort, netProto, resp)
+		_ = s.writeUDPBack(localAddr, localPort, remoteAddr, remotePort, netProto, resp)
 		return true
 	}
 	if !s.acquireDNS() {
 		s.endFlow()
 		resp := packDNSFailure(wireQuery, query, dns.RcodeServerFailure)
-		_ = s.writeUDPBack(id.LocalAddress, id.LocalPort, id.RemoteAddress, id.RemotePort, netProto, resp)
+		_ = s.writeUDPBack(localAddr, localPort, remoteAddr, remotePort, netProto, resp)
 		return true
 	}
 
@@ -60,7 +64,7 @@ func (s *Service) handleUDPDNSPacket(id stack.TransportEndpointID, pkt *stack.Pa
 		if len(wireResponse) == 0 || s.ctx.Err() != nil {
 			return
 		}
-		_ = s.writeUDPBack(id.LocalAddress, id.LocalPort, id.RemoteAddress, id.RemotePort, netProto, wireResponse)
+		_ = s.writeUDPBack(localAddr, localPort, remoteAddr, remotePort, netProto, wireResponse)
 	}()
 	return true
 }

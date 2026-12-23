@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +63,7 @@ func readTUNStream(t *testing.T, route transport.Transport) error {
 	defer cancel()
 	conn, err := gonet.DialContextTCP(ctx, peer, tcpip.FullAddress{
 		NIC:  peerNIC,
-		Addr: tcpip.AddrFrom4([4]byte{198, 51, 100, 20}),
+		Addr: netip.AddrFrom4([4]byte{198, 51, 100, 20}),
 		Port: 443,
 	}, ipv4.ProtocolNumber)
 	if err != nil {

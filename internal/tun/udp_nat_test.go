@@ -119,7 +119,7 @@ func TestUDPNAT_FullConeEIFOverTUN(t *testing.T) {
 	// app behind TUN listening on one local port for replies from any peer).
 	clientConn, err := gonet.DialUDP(peer, &tcpip.FullAddress{
 		NIC:  peerNIC,
-		Addr: tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
+		Addr: netip.AddrFrom4([4]byte{10, 0, 0, 2}),
 		Port: 45000,
 	}, nil, ipv4.ProtocolNumber)
 	if err != nil {
@@ -215,7 +215,7 @@ func TestUDPNAT_SplitTunnelIsolatesEgressClasses(t *testing.T) {
 
 	clientConn, err := gonet.DialUDP(peer, &tcpip.FullAddress{
 		NIC:  peerNIC,
-		Addr: tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
+		Addr: netip.AddrFrom4([4]byte{10, 0, 0, 2}),
 		Port: 46000,
 	}, nil, ipv4.ProtocolNumber)
 	if err != nil {
@@ -316,7 +316,7 @@ func TestStatelessUDPDNS_NoPersistentEndpoints(t *testing.T) {
 
 	// Send first query to the custom virtual DNS IP on a non-53 port (verifies
 	// DNS.Addresses matching as well as stateless handling).
-	c1 := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{198, 18, 0, 2}), 5353, ipv4.ProtocolNumber)
+	c1 := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{198, 18, 0, 2}), 5353, ipv4.ProtocolNumber)
 	if _, err := c1.Write(makeQuery("first.example")); err != nil {
 		t.Fatalf("write q1: %v", err)
 	}
@@ -324,7 +324,7 @@ func TestStatelessUDPDNS_NoPersistentEndpoints(t *testing.T) {
 
 	// Second query arrives while the sole MaxInFlight slot is occupied → must
 	// immediately return SERVFAIL.
-	c2 := dialPeerUDP(t, peer, peerNIC, tcpip.AddrFrom4([4]byte{8, 8, 8, 8}), 53, ipv4.ProtocolNumber)
+	c2 := dialPeerUDP(t, peer, peerNIC, netip.AddrFrom4([4]byte{8, 8, 8, 8}), 53, ipv4.ProtocolNumber)
 	if _, err := c2.Write(makeQuery("second.example")); err != nil {
 		t.Fatalf("write q2: %v", err)
 	}
@@ -388,7 +388,7 @@ func TestTCP_PreHandshakeRejectDecisivelyBlockedIP(t *testing.T) {
 	defer cancel()
 	_, err := gonet.DialContextTCP(ctx, peer, tcpip.FullAddress{
 		NIC:  peerNIC,
-		Addr: tcpip.AddrFrom4([4]byte{203, 0, 113, 7}),
+		Addr: netip.AddrFrom4([4]byte{203, 0, 113, 7}),
 		Port: 443,
 	}, ipv4.ProtocolNumber)
 	if err == nil {
@@ -443,7 +443,7 @@ func TestUDPNAT_QUICInitialSNIDomainRouting(t *testing.T) {
 	}
 	clientConn, err := gonet.DialUDP(peer, &tcpip.FullAddress{
 		NIC:  peerNIC,
-		Addr: tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
+		Addr: netip.AddrFrom4([4]byte{10, 0, 0, 2}),
 		Port: 47000,
 	}, nil, ipv4.ProtocolNumber)
 	if err != nil {
@@ -496,8 +496,7 @@ func TestUDPNATManager_CachesEvictionAndADMode(t *testing.T) {
 	}
 
 	id := stack.TransportEndpointID{
-		RemoteAddress: tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
-		RemotePort:    40000,
+		Remote: netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 2}), 40000),
 	}
 	dst1 := netip.MustParseAddrPort("198.51.100.1:53")
 	dst2 := netip.MustParseAddrPort("198.51.100.2:53")

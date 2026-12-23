@@ -69,7 +69,7 @@ type udpNATOutbound struct {
 
 type udpNATSession struct {
 	key        udpNATKey
-	clientIP   tcpip.Address
+	clientIP   netip.Addr
 	clientPort uint16
 	netProto   tcpip.NetworkProtocolNumber
 	family     string
@@ -131,13 +131,12 @@ func (m *udpNATManager) resetAll() {
 }
 
 func newUDPNATFlowKey(id stack.TransportEndpointID, destination netip.AddrPort) (udpNATFlowKey, bool) {
-	clientAddr, ok := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
-	if !ok {
+	if !id.Remote.Addr().IsValid() {
 		return udpNATFlowKey{}, false
 	}
 	return udpNATFlowKey{
-		clientAddr: clientAddr.Unmap(),
-		clientPort: id.RemotePort,
+		clientAddr: id.Remote.Addr().Unmap(),
+		clientPort: id.Remote.Port(),
 		dst:        destination,
 	}, true
 }
@@ -213,13 +212,12 @@ func (m *udpNATManager) sessionKey(
 	destination netip.AddrPort,
 	egressClass string,
 ) (udpNATKey, bool) {
-	clientAddr, ok := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
-	if !ok {
+	if !id.Remote.Addr().IsValid() {
 		return udpNATKey{}, false
 	}
 	key := udpNATKey{
-		clientAddr:  clientAddr.Unmap(),
-		clientPort:  id.RemotePort,
+		clientAddr:  id.Remote.Addr().Unmap(),
+		clientPort:  id.Remote.Port(),
 		familyV6:    destination.Addr().Is6(),
 		egressClass: egressClass,
 	}
@@ -401,8 +399,8 @@ func (m *udpNATManager) insertSessionLocked(
 	ctx, cancel := context.WithCancel(m.service.ctx)
 	sess := &udpNATSession{
 		key:        key,
-		clientIP:   id.RemoteAddress,
-		clientPort: id.RemotePort,
+		clientIP:   id.Remote.Addr().Unmap(),
+		clientPort: id.Remote.Port(),
 		netProto:   netProto,
 		family:     family,
 		ctx:        ctx,
@@ -469,7 +467,7 @@ func (m *udpNATManager) runSession(
 		flowCtx, flow = transport.StartFlow(sess.ctx, transport.FlowMeta{
 			Inbound: transport.InboundTUN,
 			Network: "udp",
-			Source:  endpointString(sess.clientIP, sess.clientPort),
+			Source:  endpointString(netip.AddrPortFrom(sess.key.clientAddr, sess.key.clientPort)),
 			Target:  "*",
 		}, nil)
 		flow.SetRoute(route.String(), "")
@@ -569,7 +567,7 @@ func (m *udpNATManager) runSession(
 				transport.GlobalStats.AddRx(uint64(len(payload)))
 				flow.AddRx(uint64(len(payload)))
 			}
-			peerIP := tcpipAddressFromNetip(peer.Addr().Unmap())
+			peerIP := peer.Addr().Unmap()
 			if err := m.service.writeUDPBack(
 				peerIP,
 				peer.Port(),
@@ -635,7 +633,7 @@ drain:
 			defer stop()
 			_ = lc.packet.SetReadDeadline(time.Now().Add(window))
 			buf := make([]byte, udpDatagramSize)
-			peerIP := tcpipAddressFromNetip(dst.Addr().Unmap())
+			peerIP := dst.Addr().Unmap()
 			for {
 				n, _, err := lc.packet.ReadFrom(buf)
 				if err != nil {
@@ -648,22 +646,14 @@ drain:
 	wg.Wait()
 }
 
-func tcpipAddressFromNetip(addr netip.Addr) tcpip.Address {
-	addr = addr.Unmap()
-	if addr.Is4() {
-		return tcpip.AddrFrom4(addr.As4())
-	}
-	return tcpip.AddrFrom16(addr.As16())
-}
-
 // writeUDPBack injects a UDP datagram directly into the gVisor stack from
 // (srcAddr, srcPort) to (dstAddr, dstPort) without requiring a registered
 // gVisor UDP endpoint. This powers both stateless UDP DNS hijacking and
 // full-cone (EIM) UDP NAT replies.
 func (s *Service) writeUDPBack(
-	srcAddr tcpip.Address,
+	srcAddr netip.Addr,
 	srcPort uint16,
-	dstAddr tcpip.Address,
+	dstAddr netip.Addr,
 	dstPort uint16,
 	netProto tcpip.NetworkProtocolNumber,
 	payload []byte,

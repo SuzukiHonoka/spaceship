@@ -31,12 +31,12 @@ func (s *Service) handleTCPRequest(request *tcp.ForwarderRequest) {
 	// Validate destination and reject decisively blocked IPs before completing
 	// the gVisor TCP handshake, emitting an immediate SYN-RST with zero endpoint
 	// allocation.
-	destination, err := endpointAddress(id.LocalAddress, id.LocalPort)
+	destination, err := endpointAddress(id.Local)
 	if err != nil {
 		s.rejectTCPRequest(request)
 		return
 	}
-	isDNS := s.isDNSHijackDestination(id.LocalAddress, id.LocalPort)
+	isDNS := s.isDNSHijackDestination(id.Local)
 	if !isDNS && s.staleFakeIP(destination.Addr()) {
 		s.rejectTCPRequest(request)
 		return
@@ -79,7 +79,7 @@ func (s *Service) handleTCPRequest(request *tcp.ForwarderRequest) {
 		ctx, flow = transport.StartFlow(s.ctx, transport.FlowMeta{
 			Inbound: transport.InboundTUN,
 			Network: "tcp",
-			Source:  endpointString(id.RemoteAddress, id.RemotePort),
+			Source:  endpointString(id.Remote),
 			Target:  destination.String(),
 		}, conn)
 	}
@@ -94,16 +94,16 @@ func (s *Service) handleTCPRequest(request *tcp.ForwarderRequest) {
 }
 
 // endpointString formats a gVisor endpoint for the flow tracker.
-func endpointString(address tcpip.Address, port uint16) string {
-	ap, err := endpointAddress(address, port)
+func endpointString(ap netip.AddrPort) string {
+	valid, err := endpointAddress(ap)
 	if err != nil {
 		return ""
 	}
-	return ap.String()
+	return valid.String()
 }
 
 func (s *Service) proxyTCP(ctx context.Context, conn net.Conn, id stack.TransportEndpointID) error {
-	destination, err := endpointAddress(id.LocalAddress, id.LocalPort)
+	destination, err := endpointAddress(id.Local)
 	if err != nil {
 		return err
 	}
@@ -170,11 +170,11 @@ func (s *Service) proxyTCP(ctx context.Context, conn net.Conn, id stack.Transpor
 	return nil
 }
 
-func endpointAddress(address tcpip.Address, port uint16) (netip.AddrPort, error) {
-	raw := address.AsSlice()
-	addr, ok := netip.AddrFromSlice(raw)
-	if !ok || !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() || port == 0 {
-		return netip.AddrPort{}, fmt.Errorf("tun: invalid destination %s:%d", address, port)
+func endpointAddress(ap netip.AddrPort) (netip.AddrPort, error) {
+	addr := ap.Addr()
+	port := ap.Port()
+	if !ap.IsValid() || addr.IsUnspecified() || addr.IsMulticast() || port == 0 {
+		return netip.AddrPort{}, fmt.Errorf("tun: invalid destination %s", ap)
 	}
 	return netip.AddrPortFrom(addr.Unmap(), port), nil
 }
