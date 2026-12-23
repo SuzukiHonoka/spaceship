@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -71,6 +73,30 @@ func TestServeProxyError_CanceledSkipsResponse(t *testing.T) {
 	ServeProxyError(&buf, "example.com:443", context.Canceled)
 	if buf.Len() != 0 {
 		t.Fatalf("wrote %q for canceled, want empty", buf.String())
+	}
+}
+
+type errWriter struct {
+	err error
+}
+
+func (e errWriter) Write([]byte) (int, error) { return 0, e.err }
+
+func TestServeProxyError_WriteErrorStatusSuppression(t *testing.T) {
+	var logBuf bytes.Buffer
+	oldOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(oldOut) })
+
+	ServeProxyError(errWriter{err: syscall.EPIPE}, "example.com:443", errors.New("server ack timeout"))
+	if strings.Contains(logBuf.String(), "write error status failed") {
+		t.Fatalf("expected EPIPE status write failure to be suppressed, got %q", logBuf.String())
+	}
+
+	logBuf.Reset()
+	ServeProxyError(errWriter{err: errors.New("unexpected disk error")}, "example.com:443", errors.New("server ack timeout"))
+	if !strings.Contains(logBuf.String(), "write error status failed") {
+		t.Fatalf("expected unexpected status write failure to be logged, got %q", logBuf.String())
 	}
 }
 

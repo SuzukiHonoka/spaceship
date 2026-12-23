@@ -51,7 +51,7 @@ func ServeProxyError(w io.Writer, host string, err error) {
 		return
 	}
 
-	if _, writeErr := w.Write(MessageServiceUnavailable); writeErr != nil {
+	if _, writeErr := w.Write(MessageServiceUnavailable); writeErr != nil && !utils.IsPeerReset(writeErr) {
 		log.Printf("http: write error status failed: %v", writeErr)
 	}
 }

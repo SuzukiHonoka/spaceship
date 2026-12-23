@@ -195,18 +195,23 @@ func (s *Server) handleConnect(ctx context.Context, conn ConnWriter, req *Reques
 	addr := net.JoinHostPort(host, strconv.FormatUint(uint64(req.DestAddr.Port), 10))
 	downstream := transport.NewReplyGate(conn)
 	errGroup, ctx := errgroup.WithContext(ctx)
+	var proxyErr error
 	localAddr := make(chan string)
 	errGroup.Go(func() error {
-		return route.Proxy(ctx, addr, localAddr, downstream, req.bufConn)
+		proxyErr = route.Proxy(ctx, addr, localAddr, downstream, req.bufConn)
+		return proxyErr
 	})
 
 	errGroup.Go(func() (err error) {
 		local, ok := <-localAddr
 		if !ok || local == "" {
 			if err = sendReply(conn, networkUnreachable, nil); err != nil {
+				if utils.IsPeerReset(err) {
+					return io.EOF
+				}
 				return fmt.Errorf("failed to send reply: %v", err)
 			}
-			return fmt.Errorf("proxy handshake failed for %s", host)
+			return transport.ErrProxyHandshakeFailed
 		}
 
 		// Send success
@@ -216,6 +221,9 @@ func (s *Server) handleConnect(ctx context.Context, conn ConnWriter, req *Reques
 		}
 		bind := AddrSpec{IP: net.ParseIP(ip), Port: port}
 		if err = sendReply(conn, successReply, &bind); err != nil {
+			if utils.IsPeerReset(err) {
+				return io.EOF
+			}
 			return fmt.Errorf("failed to send reply: %v", err)
 		}
 		// Release only after the success reply is written. On any failed
@@ -228,9 +236,14 @@ func (s *Server) handleConnect(ctx context.Context, conn ConnWriter, req *Reques
 		return nil
 	})
 
-	if err = errGroup.Wait(); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
-		// One short line: host already logged on the route line above.
-		log.Printf("socks: %s failed: %v", addr, err)
+	if err = errGroup.Wait(); err != nil {
+		if errors.Is(err, transport.ErrProxyHandshakeFailed) {
+			err = proxyErr
+		}
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+			// One short line: host already logged on the route line above.
+			log.Printf("socks: %s failed: %v", addr, err)
+		}
 	}
 	return nil
 }

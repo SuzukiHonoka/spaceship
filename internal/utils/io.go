@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"syscall"
 )
 
 // Close closes closer and logs unexpected errors.
@@ -26,6 +27,20 @@ func Close(closer io.Closer) {
 	}
 }
 
+// IsPeerReset reports whether err indicates the remote peer abruptly closed
+// the connection (TCP RST or broken pipe).
+func IsPeerReset(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "broken pipe")
+}
+
 // isBenignCloseError reports close results that are expected during normal
 // connection teardown and should not be logged.
 func isBenignCloseError(err error) bool {
@@ -35,14 +50,12 @@ func isBenignCloseError(err error) bool {
 	if errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrClosedPipe) ||
-		errors.Is(err, os.ErrClosed) {
+		errors.Is(err, os.ErrClosed) ||
+		IsPeerReset(err) {
 		return true
 	}
 	// Older stacks / wrappers may not wrap net.ErrClosed / syscall errors.
-	msg := err.Error()
-	return strings.Contains(msg, "use of closed network connection") ||
-		strings.Contains(msg, "connection reset by peer") ||
-		strings.Contains(msg, "broken pipe")
+	return strings.Contains(err.Error(), "use of closed network connection")
 }
 
 func PrettyByteSize(b float64) string {

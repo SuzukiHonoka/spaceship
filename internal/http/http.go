@@ -204,12 +204,14 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 
 	errGroup, ctx := errgroup.WithContext(flowCtx)
 
+	var proxyErr error
 	proxyLocalAddr := make(chan string)
 	proxyDone := make(chan struct{})
 	var handshakeDone atomic.Bool
 	errGroup.Go(func() error {
 		defer close(proxyDone)
 		err := route.Proxy(ctx, addr, proxyLocalAddr, client, pr)
+		proxyErr = err
 		// Unblock the copy goroutine on both code paths it can be stuck in:
 		//
 		// 1. Stuck in pw.Write(): closing pr (the pipe reader) causes the next
@@ -260,6 +262,9 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err = errGroup.Wait(); err != nil {
+		if errors.Is(err, transport.ErrProxyHandshakeFailed) {
+			err = proxyErr
+		}
 		// Once the upstream session was accepted, the origin may already have
 		// written response bytes (or the transport already reset/closed client
 		// via Abort). Only write a 503 status line before handshake completion.
@@ -411,9 +416,11 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	errGroup, ctx := errgroup.WithContext(flowCtx)
 
 	var established atomic.Bool
+	var proxyErr error
 	proxyLocalAddr := make(chan string)
 	errGroup.Go(func() error {
-		return route.Proxy(ctx, addr, proxyLocalAddr, downstream, src)
+		proxyErr = route.Proxy(ctx, addr, proxyLocalAddr, downstream, src)
+		return proxyErr
 	})
 
 	errGroup.Go(func() error {
@@ -425,6 +432,9 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 		// send proxy OK
 		if _, err = client.Write(MessageConnectionEstablished); err != nil {
+			if utils.IsPeerReset(err) {
+				return io.EOF
+			}
 			return fmt.Errorf("send connection established failed: %w", err)
 		}
 		established.Store(true)
@@ -438,6 +448,9 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// wait for proxy to finish
 	if err = errGroup.Wait(); err != nil {
+		if errors.Is(err, transport.ErrProxyHandshakeFailed) {
+			err = proxyErr
+		}
 		// The 200 already ended HTTP framing (and a mid-tunnel transport failure
 		// already reset/closed client via Abort). Never write a 503 status line
 		// into an established tunnel.
@@ -471,7 +484,9 @@ func (s *Server) handleConnectIP(w http.ResponseWriter, r *http.Request, host st
 	stopShutdown := context.AfterFunc(s.ctx, func() { _ = client.Close() })
 	defer stopShutdown()
 	if _, err = client.Write(MessageConnectionEstablished); err != nil {
-		log.Printf("http: CONNECT %q failed: %v", r.Host, err) // #nosec G706 -- %q escapes request-controlled log characters
+		if !utils.IsPeerReset(err) {
+			log.Printf("http: CONNECT %q failed: %v", r.Host, err) // #nosec G706 -- %q escapes request-controlled log characters
+		}
 		return
 	}
 

@@ -12,6 +12,7 @@ import (
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
 	proxy "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/proto"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -95,6 +96,12 @@ func (f *Forwarder) copySRCtoTarget(srcData *proxy.ProxySRC, payload *proxy.Prox
 	if n <= 0 {
 		pool.Put(buf)
 		if err != nil {
+			// Local clients routinely tear down idle or canceled sockets with
+			// TCP RST instead of FIN; treat that as an upload EOF rather than
+			// a proxy failure. Tunnel/stream Send errors below still propagate.
+			if utils.IsPeerReset(err) {
+				return io.EOF
+			}
 			return err
 		}
 		return transport.ErrInvalidPayload
@@ -110,6 +117,9 @@ func (f *Forwarder) copySRCtoTarget(srcData *proxy.ProxySRC, payload *proxy.Prox
 
 	f.addTx(n)
 	if err != nil {
+		if utils.IsPeerReset(err) {
+			return io.EOF
+		}
 		return err
 	}
 	return nil
@@ -206,6 +216,11 @@ func (f *Forwarder) copyTargetToSRC(ctx context.Context, buf *proxy.ProxyDST) er
 			n, err = f.writer.Write(v.Payload)
 		}
 		if err != nil {
+			// Local client already reset or closed its socket; treat as clean
+			// client teardown rather than a tunnel/download failure.
+			if utils.IsPeerReset(err) {
+				return io.EOF
+			}
 			// log.Printf("error when sending client request to target stream: %v", err)
 			return err
 		}

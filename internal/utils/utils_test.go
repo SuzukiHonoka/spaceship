@@ -2,9 +2,11 @@ package utils
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 )
 
@@ -44,6 +46,31 @@ func TestIsBenignCloseError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := isBenignCloseError(tt.err); got != tt.want {
 				t.Fatalf("isBenignCloseError(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsPeerReset(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"ECONNRESET", syscall.ECONNRESET, true},
+		{"wrapped ECONNRESET", fmt.Errorf("read tcp: %w", syscall.ECONNRESET), true},
+		{"EPIPE", syscall.EPIPE, true},
+		{"wrapped EPIPE", fmt.Errorf("write tcp: %w", syscall.EPIPE), true},
+		{"string reset", errors.New("read: connection reset by peer"), true},
+		{"string broken pipe", errors.New("write: broken pipe"), true},
+		{"io.EOF", io.EOF, false},
+		{"other error", errors.New("i/o timeout"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsPeerReset(tt.err); got != tt.want {
+				t.Fatalf("IsPeerReset(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -364,4 +365,87 @@ func TestForwarder_StartStatusesStatsAndAbort(t *testing.T) {
 	if err := fc.CopyTargetToSRC(canceled); !errors.Is(err, context.Canceled) {
 		t.Fatalf("CopyTargetToSRC(canceled) = %v, want context.Canceled", err)
 	}
+}
+
+type errReader struct {
+	err error
+}
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
+type resetAfterGateReader struct {
+	gate <-chan struct{}
+	err  error
+}
+
+func (r resetAfterGateReader) Read([]byte) (int, error) {
+	<-r.gate
+	return 0, r.err
+}
+
+type failingAbortWriter struct {
+	err     error
+	aborted bool
+}
+
+func (w *failingAbortWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func (w *failingAbortWriter) Abort() error {
+	w.aborted = true
+	return nil
+}
+
+func TestForwarder_ClientPeerResetIsBenign(t *testing.T) {
+	t.Run("upload ECONNRESET after accepted ends cleanly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream := &scriptedProxyStream{
+			ctx: ctx,
+			recvMsgs: []*proxy.ProxyDST{
+				{Status: proxy.ProxyStatus_Accepted, HeaderOrPayload: &proxy.ProxyDST_Header{Header: &proxy.ProxyDST_ProxyHeader{Addr: "127.0.0.1:9000"}}},
+			},
+		}
+		gate := make(chan struct{})
+		f := NewForwarder(ctx, cancel, stream, io.Discard, resetAfterGateReader{gate: gate, err: syscall.ECONNRESET})
+		localAddr := make(chan string, 1)
+		done := make(chan error, 1)
+		go func() { done <- f.Start("example.com:443", localAddr) }()
+		<-localAddr
+		close(gate)
+		if err := <-done; err != nil {
+			t.Fatalf("Start() = %v, want nil on post-accept client ECONNRESET", err)
+		}
+	})
+
+	t.Run("upload ECONNRESET before accepted ends cleanly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream := &scriptedProxyStream{ctx: ctx}
+		f := NewForwarder(ctx, cancel, stream, io.Discard, errReader{err: syscall.ECONNRESET})
+		if err := f.Start("example.com:443", make(chan string, 1)); err != nil {
+			t.Fatalf("Start() = %v, want nil on pre-accept client ECONNRESET", err)
+		}
+	})
+
+	t.Run("client write EPIPE ends cleanly without Abort", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream := &scriptedProxyStream{
+			ctx: ctx,
+			recvMsgs: []*proxy.ProxyDST{
+				{Status: proxy.ProxyStatus_Accepted, HeaderOrPayload: &proxy.ProxyDST_Header{Header: &proxy.ProxyDST_ProxyHeader{Addr: "127.0.0.1:9000"}}},
+				{Status: proxy.ProxyStatus_Session, HeaderOrPayload: &proxy.ProxyDST_Payload{Payload: []byte("hello")}},
+			},
+		}
+		pr, pw := io.Pipe()
+		defer func() { _ = pw.Close() }()
+		w := &failingAbortWriter{err: syscall.EPIPE}
+		f := NewForwarder(ctx, cancel, stream, w, pr)
+		if err := f.Start("example.com:443", make(chan string, 1)); err != nil {
+			t.Fatalf("Start() = %v, want nil on client write EPIPE", err)
+		}
+		if w.aborted {
+			t.Fatal("client write EPIPE should not trigger Abort")
+		}
+	})
 }
