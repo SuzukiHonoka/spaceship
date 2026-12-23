@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -184,7 +185,7 @@ func (r *Route) GenerateCache() error {
 // readRouteExt loads non-empty, non-comment lines from path.
 // The file is capped at maxRouteExtBytes and each line at maxRouteExtLine.
 func readRouteExt(path string) ([]string, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(filepath.Clean(path)) // #nosec G304 -- operator-configured external route file path
 	if err != nil {
 		return nil, fmt.Errorf("read from path: %s failed: %w", path, err)
 	}

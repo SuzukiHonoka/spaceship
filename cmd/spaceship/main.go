@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -44,7 +45,7 @@ func init() {
 // environment. Empty means no token.
 func loadManagementToken() (string, error) {
 	if *managementToken != "" {
-		raw, err := os.ReadFile(*managementToken)
+		raw, err := os.ReadFile(filepath.Clean(*managementToken)) // #nosec G304 -- operator-supplied CLI flag path for management token
 		if err != nil {
 			return "", fmt.Errorf("read management token: %w", err)
 		}
