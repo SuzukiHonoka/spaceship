@@ -751,3 +751,67 @@ func (o *observingTLSCreds) ServerHandshake(raw net.Conn) (net.Conn, credentials
 func (o *observingTLSCreds) Clone() credentials.TransportCredentials {
 	return &observingTLSCreds{TransportCredentials: o.TransportCredentials.Clone(), onHandshake: o.onHandshake}
 }
+
+// TestEndToEnd_SuspectedConnectionIsAvoidedAndReplacedWithoutTraffic verifies
+// that one bad health sample keeps new sessions off a connection, and that the
+// monitor's own pings then replace it although no session uses it any more.
+func TestEndToEnd_SuspectedConnectionIsAvoidedAndReplacedWithoutTraffic(t *testing.T) {
+	routeAllDirect(t)
+	echoAddr := startHoldEchoTarget(t)
+	relay := startISPFaultRelay(t, startProxyServer(t))
+
+	setTestPoolPolicy(t, client.PoolPolicy{
+		CheckInterval:        300 * time.Millisecond,
+		MinEvalAge:           150 * time.Millisecond,
+		RTTInflationFactor:   3.0,
+		RTTInflationMinDelta: 120 * time.Millisecond,
+		StrikeLimit:          3,
+		SlotCooldown:         2 * time.Second,
+		DrainTimeout:         10 * time.Second,
+	})
+
+	connectClientWithMux(t, relay.addr(), 2)
+	waitPool(t, 5*time.Second, "became ready", allReady(2))
+	for range 2 {
+		sendConcurrentProbes(t, echoAddr, 2, []byte("warm-baseline"))
+	}
+
+	before := relay.snapshotBytes()
+	sendEchoRoundTrip(t, echoAddr, bytes.Repeat([]byte("locate"), 64))
+	relay.setConnDelay(relay.busiestSince(before), 180*time.Millisecond)
+
+	suspected := func(details []client.ConnectionDetail) bool {
+		for _, d := range details {
+			if d.HealthStatus == "degraded" {
+				return true
+			}
+		}
+		return false
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for !suspected(client.GetConnectionDetails()) {
+		if time.Now().After(deadline) {
+			t.Fatalf("degraded connection was never suspected: %s", poolStates())
+		}
+		sendConcurrentProbes(t, echoAddr, 2, []byte("probe-traffic"))
+	}
+
+	// Both connections are free, so load alone would pick the slow one again.
+	start := time.Now()
+	sendEchoRoundTrip(t, echoAddr, []byte("must-avoid-the-suspect"))
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("new session took %s, it used the suspected connection", elapsed)
+	}
+
+	// No more sessions from here on.
+	deadline = time.Now().Add(8 * time.Second)
+	for relay.connCount() < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("suspected connection was never replaced: %s", poolStates())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	waitPool(t, 5*time.Second, "recovered", func(d []client.ConnectionDetail) bool {
+		return allReady(2)(d) && !suspected(d)
+	})
+}

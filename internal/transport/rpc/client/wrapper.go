@@ -69,6 +69,7 @@ type ConnWrapper struct {
 	// Health telemetry cached by the monitor loop for stats and admission checks.
 	degradedStrikes atomic.Int32
 	lastRetransBits atomic.Uint64 // math.Float64bits(rate)
+	probing         atomic.Bool   // a probeSuspect run is in flight
 
 	closeOnce sync.Once
 	closeErr  error
@@ -283,7 +284,7 @@ func (w ConnWrappers) pick(limit uint32) *ConnWrapper {
 //
 //  1. the least-loaded ready connection with stream capacity below limit;
 //  2. the least-loaded idle or connecting one with capacity, which costs a
-//     handshake but no new connection;
+//     handshake but no new connection, or a ready one under suspicion;
 //  3. the least-loaded live connection, even at limit, so the caller grows
 //     the pool rather than fail the session;
 //  4. only when no live connection exists, the least-loaded one in transient
@@ -292,6 +293,10 @@ func (w ConnWrappers) pick(limit uint32) *ConnWrapper {
 // Load alone would favour a connection whose transport was just reset: its
 // sessions died with it, so it reads as the emptiest, and the next session
 // would pay its reconnect while warm connections sit unused.
+//
+// A ready connection is under suspicion from its first bad health sample.
+// Replacing it takes several, and until then new sessions would stall on it.
+// The health monitor pings it meanwhile (probeSuspect).
 //
 // It keeps only the best connection per tier, so a checkout allocates nothing
 // whatever the pool size. Ties keep the earlier connection.
@@ -312,6 +317,9 @@ func (p *picker) consider(conn *ConnWrapper, state connectivity.State, load uint
 	tier := pickTier(state)
 	if tier < 0 {
 		return
+	}
+	if tier == 0 && conn.isSuspectedDegraded() {
+		tier = 1
 	}
 	if best := &p.anyLoad[tier]; best.conn == nil || load < best.load {
 		*best = pickChoice{conn, load}

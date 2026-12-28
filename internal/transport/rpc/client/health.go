@@ -8,7 +8,10 @@ import (
 	"math/rand/v2"
 	"time"
 
+	proto "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/proto"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -19,6 +22,14 @@ const (
 	// unackedStallStrikeTicks counts consecutive check ticks with unacked TCP
 	// bytes and zero forward progress before treating the socket as stalled.
 	unackedStallStrikeTicks = 2
+
+	// suspectProbePings is how many pings a suspected connection gets per check
+	// tick: enough segments for the retransmission signal (minDeltaSegs).
+	suspectProbePings = 8
+
+	// suspectProbeTimeout ends a ping. It is recorded as the sample, so it must
+	// stay well above RTTInflationMinDelta and any plausible baseline.
+	suspectProbeTimeout = 2 * time.Second
 )
 
 type wrapperHealthState struct {
@@ -159,6 +170,9 @@ func (m *healthMonitor) evaluateOnce(ctx context.Context) {
 	)
 	for _, e := range readyEntries {
 		m.updateWrapperMetrics(now, e.w, e.snap, e.st)
+		if !m.policy.DisableDegradationDetection && e.w.isSuspectedDegraded() {
+			e.w.probeSuspect(ctx, e.snap.Gen)
+		}
 
 		if proactiveTarget == nil {
 			if e.w.maxAge > 0 && e.snap.Age >= e.w.maxAge {
@@ -367,6 +381,38 @@ func (m *healthMonitor) updateWrapperMetrics(now time.Time, w *ConnWrapper, snap
 			m.poolBaselineRTT += (effRTT - m.poolBaselineRTT) / 200
 		}
 	}
+}
+
+// probeSuspect pings a suspected connection in the background. The picker keeps
+// new sessions away from it, so without pings nothing would ever confirm the
+// suspicion, which replaces the connection, or clear it.
+func (w *ConnWrapper) probeSuspect(ctx context.Context, gen uint64) {
+	if w.ClientConn == nil || w.tracker == nil || !w.probing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer w.probing.Store(false)
+		c := w.proxyClient()
+		for range suspectProbePings {
+			pingCtx, cancel := context.WithTimeout(ctx, suspectProbeTimeout)
+			start := time.Now()
+			_, err := c.Ping(pingCtx, &proto.PingRequest{})
+			elapsed := time.Since(start)
+			cancel()
+			if ctx.Err() != nil || w.draining.Load() {
+				return
+			}
+			switch status.Code(err) {
+			case codes.OK, codes.Unimplemented: // an older server's refusal is a round trip too
+				w.tracker.recordHeaderRTT(gen, elapsed)
+			case codes.DeadlineExceeded:
+				w.tracker.recordHeaderRTT(gen, elapsed)
+				return
+			default:
+				return
+			}
+		}
+	}()
 }
 
 type readyEval struct {
