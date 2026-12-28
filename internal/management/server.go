@@ -18,6 +18,7 @@ import (
 
 	"github.com/SuzukiHonoka/spaceship/v2/api"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/tproxy"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	rpcClient "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
 	rpcServer "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/server"
@@ -49,6 +50,7 @@ type Controller interface {
 	ProbeOutbounds(ctx context.Context) []api.OutboundProbe
 	SelectOutbound(group, member string) error
 	OutboundGroups() []router.GroupInfo
+	CheckReady(ctx context.Context, outbound string) api.ReadinessResult
 }
 
 // Options configures the management server.
@@ -81,6 +83,9 @@ type StatsResponse struct {
 	Mode string `json:"mode"`
 	// ActiveFlows is the tracked active flow count; omitted when tracking is off.
 	ActiveFlows *int `json:"active_flows,omitempty"`
+	// TPROXY reports transparent proxy TCP/UDP session usage and limit events
+	// when a TPROXY listener is active.
+	TPROXY *tproxy.Stats `json:"tproxy,omitempty"`
 }
 
 // ipIsLoopback reports whether a "host:port" (or bare "host") string refers to a
@@ -220,6 +225,7 @@ func newHandler(opts Options, events *eventHub) http.Handler {
 	mux.HandleFunc("GET /api/outbounds", s.handleOutbounds)
 	mux.HandleFunc("PUT /api/outbounds/{group}", s.handleSelectOutbound)
 	mux.HandleFunc("POST /api/outbounds/probe", s.handleProbeOutbounds)
+	mux.HandleFunc("GET /api/ready", s.handleReady)
 	mux.HandleFunc("GET /api/events", s.handleEvents)
 	return loopbackGuard(mutationGuard(opts.Token, securityHeaders(mux)))
 }
@@ -230,16 +236,32 @@ func Start(ctx context.Context, addr string) error {
 	return StartWithOptions(ctx, addr, Options{})
 }
 
-// StartWithOptions is Start with a token and a controller.
-func StartWithOptions(ctx context.Context, addr string, opts Options) error {
+// Listen validates addr is loopback-only and binds the management TCP listener
+// without entering Serve. Callers use Listen followed by ServeWithOptions when
+// they need startup readiness synchronization.
+func Listen(addr string) (net.Listener, error) {
 	if !ipIsLoopback(addr) {
-		return fmt.Errorf("management server must be bound to a loopback address, got: %s", addr)
+		return nil, fmt.Errorf("management server must be bound to a loopback address, got: %s", addr)
 	}
-
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("management server listen: %w", err)
+		return nil, fmt.Errorf("management server listen: %w", err)
 	}
+	return ln, nil
+}
+
+// StartWithOptions is Start with a token and a controller.
+func StartWithOptions(ctx context.Context, addr string, opts Options) error {
+	ln, err := Listen(addr)
+	if err != nil {
+		return err
+	}
+	return ServeWithOptions(ctx, ln, opts)
+}
+
+// ServeWithOptions serves the management API on an already-bound listener until
+// ctx is canceled.
+func ServeWithOptions(ctx context.Context, ln net.Listener, opts Options) error {
 	log.Printf("management server listening on http://%s", ln.Addr())
 	if opts.Token == "" {
 		log.Printf("management server: no token set; state-changing endpoints rely on the loopback and origin checks")
@@ -333,6 +355,7 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 		ProxySessions: rpcServer.ProxySessionStatistics(),
 		Outbounds:     rpcClient.OutboundSummaries(),
 		Mode:          router.OutboundMode().String(),
+		TPROXY:        tproxy.Statistics(),
 	}
 	if t := transport.CurrentTracker(); t != nil {
 		n := t.ActiveCount()

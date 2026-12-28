@@ -480,6 +480,10 @@ func (m *mockProxyClient2) ProxyPacket(context.Context, ...grpc.CallOption) (grp
 	return nil, nil
 }
 
+func (m *mockProxyClient2) Ping(context.Context, *proto.PingRequest, ...grpc.CallOption) (*proto.PingResponse, error) {
+	return &proto.PingResponse{}, nil
+}
+
 func TestClient_DialPacket_Success(t *testing.T) {
 	m := &mockProxyClient2{}
 	c := &Client{ProxyClient: m}

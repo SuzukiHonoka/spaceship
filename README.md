@@ -241,8 +241,10 @@ the listener with `listen_tproxy`:
   `"tcp"`, or `"udp"`.
 - `tproxy.max_connections` (default `1024`, max `65536`) bounds concurrent TCP
   sessions; `tproxy.max_udp_sessions` (default `1024`, max `65536`) bounds
-  concurrent UDP sessions with LRU eviction when full. The `tproxy` section is
-  rejected without `listen_tproxy`.
+  concurrent UDP sessions with LRU eviction when full. Hitting either limit
+  emits a rate-limited warning and increments the `tproxy` counters in
+  `GET /api/stats` (`tcp_limit_reached`, `udp_sessions_evicted`). The `tproxy`
+  section is rejected without `listen_tproxy`.
 - `tproxy.bypass_mark` defaults to decimal `21328` (`0x5350`) and is applied
   with `SO_MARK` to Spaceship's outbound sockets and transparent UDP reply
   sockets so `OUTPUT` mangle rules can exempt them. Setting `0` disables marking
@@ -250,9 +252,15 @@ the listener with `listen_tproxy`:
   are rejected.
 
 Binding `IP_TRANSPARENT` requires `CAP_NET_ADMIN` (or `CAP_NET_RAW`; setting
-`SO_MARK` requires `CAP_NET_ADMIN`). TPROXY requires a policy routing rule and
-local delivery route so marked packets enter `PREROUTING` for local socket
-delivery:
+`SO_MARK` requires `CAP_NET_ADMIN`). Sending transparent UDP replies from
+remote privileged ports below `net.ipv4.ip_unprivileged_port_start` (default
+`1024` — including QUIC on UDP/443, DNS on UDP/53, and NTP on UDP/123) also
+requires `CAP_NET_BIND_SERVICE` (or lowering `ip_unprivileged_port_start`).
+When UDP TPROXY starts without that permission, Spaceship logs a startup
+warning because listeners still bind cleanly on high ports while replies from
+privileged remote ports fail with `EACCES`. TPROXY requires a policy routing
+rule and local delivery route so marked packets enter `PREROUTING` for local
+socket delivery:
 
 ```shell
 # Policy routing for TPROXY mark 1
@@ -738,7 +746,8 @@ token, existing `POST /api/routes/test` callers keep working.
 | Method and path | Purpose |
 |---|---|
 | `GET /api/health` | Liveness |
-| `GET /api/stats` | Totals, speeds, pool summary, per-outbound `outbounds`, `mode`, `active_flows` |
+| `GET /api/ready` | Readiness: verifies listeners are bound and performs an authenticated round trip (`Ping`) to the active tunnel server (`200` when ready, `503` otherwise). Optional query: `outbound=<tag>` |
+| `GET /api/stats` | Totals, speeds, pool summary, per-outbound `outbounds`, `mode`, `active_flows`, `tproxy` limit counters |
 | `GET /api/connections` | Active and recently closed flows. Query: `state` (`active`, `closed`, `all`), `egress`, `host`, `inbound`, `network`, `limit` |
 | `DELETE /api/connections/{id}` | Cancel a flow and close its client connection |
 | `GET /api/mode`, `PUT /api/mode` | Read or set `{"mode":"rule"}` (`rule`, `global`, `direct`) |
@@ -775,7 +784,33 @@ stale address is refused until DNS assigns it again.
 
 Embedders can call the same operations on `api.Launcher`: `SetOutboundMode`,
 `TestRoute`, `SnapshotConnections`, `CloseConnection`, `FlushDNS`,
-`ReloadRoutes`, `ProbeOutbounds`, `OutboundGroups`, and `SelectOutbound`.
+`ReloadRoutes`, `ProbeOutbounds`, `OutboundGroups`, `SelectOutbound`, and
+`CheckReady`.
+
+## systemd Integration
+
+When `NOTIFY_SOCKET` is set, Spaceship supports `systemd` readiness and runtime
+watchdog notifications without external dependencies:
+
+- `READY=1` is sent only after all configured listeners (and the `-mgmt` HTTP
+  server, if enabled) are bound. Units can use `Type=notify` instead of polling
+  listening ports.
+- `STOPPING=1` is sent as soon as `SIGTERM` or `SIGINT` arrives.
+- When `WatchdogSec=` is configured (`WATCHDOG_USEC`), Spaceship runs a local
+  liveness check (launcher/listener locks and local `/api/health` when `-mgmt`
+  is enabled — never remote network reachability) at half the watchdog interval
+  and sends `WATCHDOG=1` only when healthy, allowing systemd to restart a hung
+  process.
+
+Example capabilities for a non-root Linux TPROXY gateway unit:
+
+```ini
+[Service]
+Type=notify
+WatchdogSec=30s
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+```
 
 ## Benchmarks
 

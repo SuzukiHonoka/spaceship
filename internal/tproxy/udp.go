@@ -603,18 +603,20 @@ func (m *udpManager) enqueueNAT(sess *udpNATSession, destination netip.AddrPort,
 	}
 }
 
-func (m *udpManager) evictLRULocked() {
+func (m *udpManager) evictLRULocked() bool {
 	if m.lru.Len() < m.server.cfg.MaxUDPSessions {
-		return
+		return false
 	}
 	back := m.lru.Back()
 	if back == nil {
-		return
+		return false
 	}
 	victim := back.Value.(udpManagedSession)
 	m.lru.Remove(back)
 	victim.detachFromManagerLocked(m)
+	m.server.activeUDP.Store(int64(m.lru.Len()))
 	victim.cancelSession()
+	return true
 }
 
 func (m *udpManager) handleNATPacket(
@@ -658,7 +660,7 @@ func (m *udpManager) handleNATPacket(
 		return true
 	}
 
-	m.evictLRULocked()
+	evicted := m.evictLRULocked()
 	// #nosec G118 -- cancel is retained by udpNATSession and invoked by finishNATSession/closeAll.
 	ctx, cancel := context.WithCancel(m.server.ctx)
 	sess := &udpNATSession{
@@ -673,10 +675,15 @@ func (m *udpManager) handleNATPacket(
 	sess.touch()
 	sess.lruElem = m.lru.PushFront(sess)
 	m.natSessions[key] = sess
+	m.server.activeUDP.Store(int64(m.lru.Len()))
 	m.recordFlowLocked(flow, egressClass, name)
 	m.enqueueNAT(sess, destination, payload)
 	m.server.handlers.Add(1)
 	m.mu.Unlock()
+
+	if evicted {
+		m.server.noteUDPSessionEvicted()
+	}
 
 	go m.runNATSession(sess, route, dialer)
 	return true
@@ -692,6 +699,7 @@ func (m *udpManager) finishNATSession(sess *udpNATSession) {
 			m.lru.Remove(sess.lruElem)
 			sess.lruElem = nil
 		}
+		m.server.activeUDP.Store(int64(m.lru.Len()))
 	}
 	m.mu.Unlock()
 	m.server.handlers.Done()
@@ -922,7 +930,7 @@ func (m *udpManager) handleTuplePacket(
 		return
 	}
 
-	m.evictLRULocked()
+	evicted := m.evictLRULocked()
 	// #nosec G118 -- cancel is retained by udp4TupleSession and invoked by finishTupleSession/closeAll.
 	ctx, cancel := context.WithCancel(m.server.ctx)
 	sess := &udp4TupleSession{
@@ -937,9 +945,14 @@ func (m *udpManager) handleTuplePacket(
 	sess.touch()
 	sess.lruElem = m.lru.PushFront(sess)
 	m.tupleSessions[flow] = sess
+	m.server.activeUDP.Store(int64(m.lru.Len()))
 	sess.sendCh <- append([]byte(nil), payload...)
 	m.server.handlers.Add(1)
 	m.mu.Unlock()
+
+	if evicted {
+		m.server.noteUDPSessionEvicted()
+	}
 
 	go m.runTupleSession(sess, route)
 }
@@ -954,6 +967,7 @@ func (m *udpManager) finishTupleSession(sess *udp4TupleSession) {
 			m.lru.Remove(sess.lruElem)
 			sess.lruElem = nil
 		}
+		m.server.activeUDP.Store(int64(m.lru.Len()))
 	}
 	m.mu.Unlock()
 	m.server.handlers.Done()

@@ -14,6 +14,12 @@ func Supported() bool {
 	return false
 }
 
+// VerifyLowPortBind is a Linux-only privilege check; non-Linux platforms do
+// not support TPROXY.
+func VerifyLowPortBind() error {
+	return nil
+}
+
 func listenTCP(context.Context, string) (net.Listener, error) {
 	return nil, ErrUnsupported
 }

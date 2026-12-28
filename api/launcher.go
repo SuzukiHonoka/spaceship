@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/dns"
@@ -57,6 +60,12 @@ type Launcher struct {
 	// forceExitHook, when set, replaces os.Exit in tests so disarm races can
 	// be asserted without killing the test binary.
 	forceExitHook func()
+
+	ready          atomic.Bool
+	lifecycleMu    sync.Mutex
+	onReady        func()
+	onStopping     func()
+	livenessProbes []func() bool
 }
 
 func NewLauncher() *Launcher {
@@ -67,6 +76,95 @@ func NewLauncher() *Launcher {
 
 func (l *Launcher) SkipInternalLogging() {
 	l.skipInternalLogging = true
+}
+
+// SetOnReady registers a callback invoked once all configured listeners for a
+// launch are bound and serving.
+func (l *Launcher) SetOnReady(fn func()) {
+	l.lifecycleMu.Lock()
+	l.onReady = fn
+	l.lifecycleMu.Unlock()
+}
+
+// SetOnStopping registers a callback invoked when a stop signal arrives.
+func (l *Launcher) SetOnStopping(fn func()) {
+	l.lifecycleMu.Lock()
+	l.onStopping = fn
+	l.lifecycleMu.Unlock()
+}
+
+// Ready reports whether all configured listeners are currently bound and up.
+func (l *Launcher) Ready() bool {
+	return l != nil && l.ready.Load()
+}
+
+func (l *Launcher) markReady(probes []func() bool) {
+	l.lifecycleMu.Lock()
+	l.livenessProbes = append([]func() bool(nil), probes...)
+	fn := l.onReady
+	l.ready.Store(true)
+	l.lifecycleMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (l *Launcher) markStopping() {
+	l.ready.Store(false)
+	l.lifecycleMu.Lock()
+	fn := l.onStopping
+	l.lifecycleMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (l *Launcher) clearReady() {
+	l.ready.Store(false)
+	l.lifecycleMu.Lock()
+	l.livenessProbes = nil
+	l.lifecycleMu.Unlock()
+}
+
+// CheckLiveness performs a local-only health check (never touching the remote
+// tunnel) suitable for a systemd runtime watchdog. It verifies that the
+// launcher's locks and registered listener state locks are not deadlocked.
+func (l *Launcher) CheckLiveness(ctx context.Context) error {
+	if l == nil {
+		return errors.New("launcher is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() {
+		l.tunMu.Lock()
+		_ = l.runCtx
+		l.tunMu.Unlock()
+
+		l.lifecycleMu.Lock()
+		probes := append([]func() bool(nil), l.livenessProbes...)
+		isReady := l.ready.Load()
+		l.lifecycleMu.Unlock()
+
+		if !isReady {
+			done <- errors.New("listeners not ready")
+			return
+		}
+		for _, probe := range probes {
+			if probe != nil && !probe() {
+				done <- errors.New("listener liveness probe reported unhealthy")
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (l *Launcher) launchServer(ctx context.Context, cfg *config.MixedConfig) error {
@@ -97,19 +195,39 @@ func (l *Launcher) launchServer(ctx context.Context, cfg *config.MixedConfig) er
 		return fmt.Errorf("create server failed: %w", err)
 	}
 
+	rpcLn, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("serve rpc failed: listen at %s error %w", cfg.Listen, err)
+	}
+
+	var (
+		qs     interface{ Serve(context.Context, net.PacketConn) error }
+		quicPC net.PacketConn
+	)
+	if q := cfg.Server.QUIC; q != nil && q.Enabled {
+		quicSrv, err := newQUICServer(s, cfg)
+		if err != nil {
+			_ = rpcLn.Close()
+			return fmt.Errorf("create quic server failed: %w", err)
+		}
+		pc, err := net.ListenPacket("udp", q.Listen)
+		if err != nil {
+			_ = rpcLn.Close()
+			return fmt.Errorf("serve quic failed: quic: listen %s: %w", q.Listen, err)
+		}
+		qs = quicSrv
+		quicPC = pc
+	}
+
 	errGroup.Go(func() error {
-		if err := s.ListenAndServe(cfg.Listen); err != nil {
+		if err := s.Serve(rpcLn); err != nil {
 			return fmt.Errorf("serve rpc failed: %w", err)
 		}
 		return nil
 	})
-	if q := cfg.Server.QUIC; q != nil && q.Enabled {
-		qs, err := newQUICServer(s, cfg)
-		if err != nil {
-			return fmt.Errorf("create quic server failed: %w", err)
-		}
+	if qs != nil && quicPC != nil {
 		errGroup.Go(func() error {
-			if err := qs.ListenAndServe(ctx, q.Listen); err != nil {
+			if err := qs.Serve(ctx, quicPC); err != nil {
 				return fmt.Errorf("serve quic failed: %w", err)
 			}
 			return nil
@@ -118,6 +236,9 @@ func (l *Launcher) launchServer(ctx context.Context, cfg *config.MixedConfig) er
 	errGroup.Go(func() error {
 		return l.listenSignal(ctx)
 	})
+
+	l.markReady(nil)
+	defer l.clearReady()
 
 	err = errGroup.Wait()
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrSignalArrived) {
@@ -280,6 +401,23 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 	l.beginRun(ctx, cfg.BlockIPv6DNS, cfg.TUN != nil, tunSplit)
 	defer l.clearRunState()
 
+	// Bind all configured frontend listeners synchronously before starting any
+	// serve loops so a later bind error cleans up cleanly and readiness
+	// notifications (systemd READY=1, /api/ready) fire only once every socket
+	// is actually bound.
+	var (
+		pendingClosers []io.Closer
+		startFns       []func() error
+		livenessProbes []func() bool
+	)
+	closePending := func() {
+		for i := len(pendingClosers) - 1; i >= 0; i-- {
+			_ = pendingClosers[i].Close()
+		}
+		pendingClosers = nil
+	}
+	defer func() { closePending() }()
+
 	// Create the Linux gVisor TUN frontend before starting the other listeners so
 	// a device/configuration failure is atomic from the operator's perspective.
 	if cfg.TUN != nil {
@@ -293,6 +431,7 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		}
 		pool, err := installFakeIP(tunService, tunConfig, tunSplit, tunSplit != nil, fakeIPServerHosts(cfg))
 		if err != nil {
+			_ = tunService.Close()
 			return fmt.Errorf("configure fake-ip: %w", err)
 		}
 		l.tunMu.Lock()
@@ -300,7 +439,7 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		l.tunMu.Unlock()
 		defer utils.Close(tunService)
 
-		errGroup.Go(func() error {
+		startFns = append(startFns, func() error {
 			if err := tunService.Run(); err != nil {
 				return fmt.Errorf("serve tun: %w", err)
 			}
@@ -316,9 +455,14 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 			socksCfg.HandshakeTimeout = time.Duration(cfg.SOCKS.HandshakeTimeout) * time.Second
 		}
 		s := socks.New(ctx, socksCfg)
+		ln, err := net.Listen("tcp", cfg.ListenSocks)
+		if err != nil {
+			return fmt.Errorf("serve socks failed: failed to listen addr [tcp] %s: %w", cfg.ListenSocks, err)
+		}
+		pendingClosers = append(pendingClosers, ln)
 
-		errGroup.Go(func() error {
-			if err := s.ListenAndServe("tcp", cfg.ListenSocks); err != nil {
+		startFns = append(startFns, func() error {
+			if err := s.ServeListener(ln); err != nil {
 				return fmt.Errorf("serve socks failed: %w", err)
 			}
 			return nil
@@ -339,9 +483,14 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 			socksCfg.HandshakeTimeout = time.Duration(cfg.SOCKS.HandshakeTimeout) * time.Second
 		}
 		s := socks.New(ctx, socksCfg)
+		ln, err := net.Listen("unix", unixAddr)
+		if err != nil {
+			return fmt.Errorf("serve unix socks failed: failed to listen addr [unix] %s: %w", unixAddr, err)
+		}
+		pendingClosers = append(pendingClosers, ln)
 
-		errGroup.Go(func() error {
-			if err := s.ListenAndServe("unix", unixAddr); err != nil {
+		startFns = append(startFns, func() error {
+			if err := s.ServeListener(ln); err != nil {
 				return fmt.Errorf("serve unix socks failed: %w", err)
 			}
 			return nil
@@ -352,9 +501,14 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 	if cfg.ListenHttp != "" {
 		httpCfg := &http.Config{Credentials: basicAuth}
 		h := http.New(ctx, httpCfg)
+		ln, err := net.Listen("tcp", cfg.ListenHttp)
+		if err != nil {
+			return fmt.Errorf("serve http failed: %w", err)
+		}
+		pendingClosers = append(pendingClosers, ln)
 
-		errGroup.Go(func() error {
-			if err := h.ListenAndServe("tcp", cfg.ListenHttp); err != nil {
+		startFns = append(startFns, func() error {
+			if err := h.Serve(ln); err != nil {
 				return fmt.Errorf("serve http failed: %w", err)
 			}
 			return nil
@@ -371,9 +525,14 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		if err != nil {
 			return fmt.Errorf("configure redirect: %w", err)
 		}
+		ln, err := net.Listen("tcp", cfg.ListenRedirect)
+		if err != nil {
+			return fmt.Errorf("serve redirect failed: listen on %s: %w", cfg.ListenRedirect, err)
+		}
+		pendingClosers = append(pendingClosers, ln)
 
-		errGroup.Go(func() error {
-			if err := s.ListenAndServe(cfg.ListenRedirect); err != nil {
+		startFns = append(startFns, func() error {
+			if err := s.Serve(ln); err != nil {
 				return fmt.Errorf("serve redirect failed: %w", err)
 			}
 			return nil
@@ -390,9 +549,20 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		if err != nil {
 			return fmt.Errorf("configure tproxy: %w", err)
 		}
+		tcpLn, udpConn, err := s.Listen(cfg.ListenTPROXY)
+		if err != nil {
+			return fmt.Errorf("serve tproxy failed: %w", err)
+		}
+		if tcpLn != nil {
+			pendingClosers = append(pendingClosers, tcpLn)
+		}
+		if udpConn != nil {
+			pendingClosers = append(pendingClosers, udpConn)
+		}
+		livenessProbes = append(livenessProbes, s.Alive)
 
-		errGroup.Go(func() error {
-			if err := s.ListenAndServe(cfg.ListenTPROXY); err != nil {
+		startFns = append(startFns, func() error {
+			if err := s.Serve(tcpLn, udpConn); err != nil {
 				return fmt.Errorf("serve tproxy failed: %w", err)
 			}
 			return nil
@@ -408,19 +578,33 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		if listenSplit != nil {
 			dnsSrv.SetExchanger(listenSplit)
 		}
+		bound, err := dnsSrv.Listen()
+		if err != nil {
+			return fmt.Errorf("serve dns failed: %w", err)
+		}
+		pendingClosers = append(pendingClosers, bound)
 
-		errGroup.Go(func() error {
-			if err := dnsSrv.Start(ctx); err != nil {
+		startFns = append(startFns, func() error {
+			if err := dnsSrv.Serve(ctx, bound); err != nil {
 				return fmt.Errorf("serve dns failed: %w", err)
 			}
 			return nil
 		})
 	}
 
+	// Hand listener ownership over to the serve goroutines before marking ready.
+	pendingClosers = nil
+	for _, fn := range startFns {
+		errGroup.Go(fn)
+	}
+
 	// listen interrupts
 	errGroup.Go(func() error {
 		return l.listenSignal(ctx)
 	})
+
+	l.markReady(livenessProbes)
+	defer l.clearReady()
 
 	// blocks main
 	err := errGroup.Wait()

@@ -167,6 +167,11 @@ func (s *Server) ListenAndServe(addr string) error {
 	return s.serve(listener)
 }
 
+// Serve serves gRPC traffic on an already-bound listener until s.Ctx ends.
+func (s *Server) Serve(listener net.Listener) error {
+	return s.serve(listener)
+}
+
 func (s *Server) serve(listener net.Listener) error {
 	if listener == nil {
 		return errors.New("rpc: nil listener")
@@ -212,6 +217,15 @@ func (s *Server) serve(listener net.Listener) error {
 }
 
 var admittedHeaderMD = metadata.MD{"x-spaceship-admitted": {"1"}}
+
+// Ping acknowledges an authenticated readiness probe without consuming proxy
+// session or DNS admission slots.
+func (s *Server) Ping(ctx context.Context, _ *proto.PingRequest) (*proto.PingResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	return &proto.PingResponse{}, nil
+}
 
 func (s *Server) Proxy(stream proto.Proxy_ProxyServer) error {
 	if stream == nil {

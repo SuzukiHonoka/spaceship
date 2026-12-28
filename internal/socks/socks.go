@@ -80,6 +80,15 @@ func (s *Server) ListenAndServe(network, addr string) error {
 	if err != nil {
 		return fmt.Errorf("failed to listen addr [%s] %s: %v", network, addr, err)
 	}
+	return s.ServeListener(l)
+}
+
+// ServeListener attaches an already-bound listener and serves until s.ctx is
+// canceled, Close is called, or a fatal accept error occurs.
+func (s *Server) ServeListener(l net.Listener) error {
+	if l == nil {
+		return net.ErrClosed
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -98,7 +107,7 @@ func (s *Server) ListenAndServe(network, addr string) error {
 
 	// Wait for context done or server error
 	select {
-	case err = <-serverErr:
+	case err := <-serverErr:
 		return err
 	case <-s.ctx.Done():
 		utils.Close(s)

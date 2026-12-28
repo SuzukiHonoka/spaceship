@@ -35,6 +35,10 @@ func (s *DynamicProxyServer) RegisterWithGRPC(grpcServer *grpc.Server) {
 				MethodName: "DnsExchange",
 				Handler:    s.createDnsExchangeHandler(),
 			},
+			{
+				MethodName: "Ping",
+				Handler:    s.createPingHandler(),
+			},
 		},
 		Streams: []grpc.StreamDesc{
 			{
@@ -93,6 +97,27 @@ func (s *DynamicProxyServer) createDnsResolveHandler() grpc.MethodHandler {
 		}
 		handler := func(ctx context.Context, req any) (any, error) {
 			return srv.(proto.ProxyServer).DnsResolve(ctx, req.(*proto.DnsRequest))
+		}
+		return interceptor(ctx, in, info, handler)
+	}
+}
+
+// createPingHandler creates a handler for Ping.
+func (s *DynamicProxyServer) createPingHandler() grpc.MethodHandler {
+	return func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+		in := new(proto.PingRequest)
+		if err := dec(in); err != nil {
+			return nil, err
+		}
+		if interceptor == nil {
+			return srv.(proto.ProxyServer).Ping(ctx, in)
+		}
+		info := &grpc.UnaryServerInfo{
+			Server:     srv,
+			FullMethod: rpc.GetPingMethodName(),
+		}
+		handler := func(ctx context.Context, req any) (any, error) {
+			return srv.(proto.ProxyServer).Ping(ctx, req.(*proto.PingRequest))
 		}
 		return interceptor(ctx, in, info, handler)
 	}

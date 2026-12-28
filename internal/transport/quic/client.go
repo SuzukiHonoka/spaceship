@@ -536,3 +536,26 @@ func (p *Pool) DnsExchange(ctx context.Context, in *proxy.DnsExchangeRequest, _ 
 func (p *Pool) DnsResolve(context.Context, *proxy.DnsRequest, ...grpc.CallOption) (*proxy.DnsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "quic: DnsResolve is not supported; use DnsExchange")
 }
+
+// Ping performs an authenticated round trip over a QUIC stream to verify that
+// the server accepts our user UUID and responds end-to-end.
+func (p *Pool) Ping(ctx context.Context, _ *proxy.PingRequest, _ ...grpc.CallOption) (*proxy.PingResponse, error) {
+	c, str, err := p.openStream(ctx, opPing, 0)
+	if err != nil {
+		return nil, err
+	}
+	cs := newClientStream[proxy.PingRequest, proxy.PingResponse](ctx, p, c, str, nil)
+	// Ping carries no header frame; the server replies with only a status frame.
+	cs.hdrOnce.Do(func() {})
+	defer cs.finish(streamCode(codes.Canceled))
+	_ = cs.CloseSend()
+	var resp proxy.PingResponse
+	switch err := cs.RecvMsg(&resp); {
+	case errors.Is(err, io.EOF):
+		return &resp, nil
+	case err == nil:
+		return nil, errProtocol
+	default:
+		return nil, err
+	}
+}

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"github.com/SuzukiHonoka/spaceship/v2/api"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/indicator"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/management"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/systemd"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/utils"
@@ -97,20 +100,67 @@ func main() {
 		}
 	}
 
-	// Start management HTTP server if requested.
+	// Bind and start management HTTP server if requested. Binding synchronously
+	// before Launch ensures port conflicts fail immediately and that systemd
+	// READY=1 is only sent after both the management server and all proxy
+	// listeners are listening.
+	var mgmtBoundAddr string
 	if *managementAddr != "" {
 		token, err := loadManagementToken()
 		if err != nil {
 			log.Fatalf("management: %v", err)
 		}
+		mgmtLn, err := management.Listen(*managementAddr)
+		if err != nil {
+			log.Fatalf("management: %v", err)
+		}
+		mgmtBoundAddr = mgmtLn.Addr().String()
 		mgmtCtx, mgmtCancel := context.WithCancel(context.Background())
 		defer mgmtCancel()
 		opts := management.Options{Token: token, Controller: launcher}
 		go func() {
-			if err := management.StartWithOptions(mgmtCtx, *managementAddr, opts); err != nil {
+			if err := management.ServeWithOptions(mgmtCtx, mgmtLn, opts); err != nil {
 				log.Printf("management server stopped: %v", err)
 			}
 		}()
+	}
+
+	// Wire systemd readiness and runtime watchdog notifications (no-op when
+	// NOTIFY_SOCKET is unset).
+	notifier := systemd.NewNotifier()
+	watchdogCtx, stopWatchdog := context.WithCancel(context.Background())
+	defer stopWatchdog()
+	if notifier.Enabled() {
+		var mgmtClient *http.Client
+		if mgmtBoundAddr != "" {
+			mgmtClient = &http.Client{
+				Transport: &http.Transport{DisableKeepAlives: true},
+			}
+		}
+		launcher.SetOnReady(func() {
+			if _, err := notifier.Notify(systemd.StateReady); err != nil {
+				log.Printf("systemd: send READY=1 failed: %v", err)
+			}
+			if interval, ok := systemd.WatchdogInterval(); ok {
+				go systemd.RunWatchdog(watchdogCtx, notifier, interval, func(ctx context.Context) error {
+					if err := launcher.CheckLiveness(ctx); err != nil {
+						return err
+					}
+					if mgmtClient != nil {
+						if err := checkLocalHealth(ctx, mgmtClient, mgmtBoundAddr); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+		})
+		launcher.SetOnStopping(func() {
+			stopWatchdog()
+			if _, err := notifier.Notify(systemd.StateStopping); err != nil {
+				log.Printf("systemd: send STOPPING=1 failed: %v", err)
+			}
+		})
 	}
 
 	// prompt
@@ -160,4 +210,23 @@ func showStatsFunc(ctx context.Context, interval time.Duration, ir *indicator.In
 			return
 		}
 	}
+}
+
+// checkLocalHealth verifies the loopback management server is accepting and
+// answering requests for the systemd runtime watchdog.
+func checkLocalHealth(ctx context.Context, client *http.Client, addr string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/api/health", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("management /api/health returned HTTP %d", resp.StatusCode)
+	}
+	return nil
 }

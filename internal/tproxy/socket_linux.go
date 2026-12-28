@@ -9,12 +9,94 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"golang.org/x/sys/unix"
 )
+
+const (
+	unprivilegedPortStartPath = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
+	defaultUnprivilegedPort   = 1024
+)
+
+// readUnprivilegedPortStart returns Linux's net.ipv4.ip_unprivileged_port_start
+// sysctl, falling back to 1024 when procfs is unreadable.
+func readUnprivilegedPortStart() int {
+	raw, err := os.ReadFile(unprivilegedPortStartPath)
+	if err != nil {
+		return defaultUnprivilegedPort
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || v < 0 {
+		return defaultUnprivilegedPort
+	}
+	return v
+}
+
+// VerifyLowPortBind probes whether this process can bind a transparent UDP
+// reply socket on a privileged port (< net.ipv4.ip_unprivileged_port_start).
+// Without CAP_NET_BIND_SERVICE (or lowering ip_unprivileged_port_start),
+// TPROXY starts normally on a high listen port but every UDP reply from a
+// privileged remote port (e.g. QUIC/443, DNS/53, NTP/123) fails with EACCES.
+func VerifyLowPortBind() error {
+	unprivStart := readUnprivilegedPortStart()
+	if unprivStart <= 1 {
+		return nil
+	}
+	probePort := min(443, unprivStart-1)
+	for _, probe := range [...]struct {
+		family int
+		isV6   bool
+		sa     unix.Sockaddr
+	}{
+		{
+			family: unix.AF_INET,
+			isV6:   false,
+			sa:     &unix.SockaddrInet4{Port: probePort, Addr: [4]byte{192, 0, 2, 1}},
+		},
+		{
+			family: unix.AF_INET6,
+			isV6:   true,
+			sa:     &unix.SockaddrInet6{Port: probePort, Addr: [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
+		},
+	} {
+		fd, err := unix.Socket(probe.family, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			continue
+		}
+		attempted, bindErr := probeTransparentLowPort(fd, probe.isV6, probe.sa)
+		_ = unix.Close(fd)
+		if !attempted {
+			return nil
+		}
+		if errors.Is(bindErr, unix.EACCES) || errors.Is(bindErr, unix.EPERM) {
+			return fmt.Errorf(
+				"cannot bind transparent UDP port %d (below net.ipv4.ip_unprivileged_port_start=%d): %w",
+				probePort, unprivStart, bindErr,
+			)
+		}
+		return nil
+	}
+	return nil
+}
+
+func probeTransparentLowPort(fd int, isV6 bool, sa unix.Sockaddr) (attempted bool, err error) {
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		return false, nil
+	}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+		return false, nil
+	}
+	if err := setTransparentOpt(fd, isV6); err != nil {
+		// Missing IP_TRANSPARENT is reported fatally by listenUDP itself.
+		return false, nil
+	}
+	return true, unix.Bind(fd, sa)
+}
 
 // Supported reports whether this binary can serve Linux netfilter TPROXY
 // traffic.

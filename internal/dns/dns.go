@@ -182,25 +182,76 @@ func (c *boundedConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// BoundListeners holds the pre-bound TCP and UDP sockets for a DNS Server.
+type BoundListeners struct {
+	tcp       net.Listener
+	udp       net.PacketConn
+	boundAddr string
+}
+
+// Close releases both sockets if Serve was never called.
+func (b *BoundListeners) Close() error {
+	if b == nil {
+		return nil
+	}
+	var errs []error
+	if b.udp != nil {
+		errs = append(errs, b.udp.Close())
+	}
+	if b.tcp != nil {
+		errs = append(errs, b.tcp.Close())
+	}
+	return errors.Join(errs...)
+}
+
+// Listen binds the DNS server's TCP and UDP sockets without entering Serve.
+// Callers use Listen followed by Serve when startup readiness must wait until
+// every listener socket is bound.
+func (s *Server) Listen() (*BoundListeners, error) {
+	addr := s.addr
+	if addr == "" {
+		addr = ":domain"
+	}
+	tcpListener, udpConn, boundAddr, err := listenUDPAndTCP(addr)
+	if err != nil {
+		return nil, err
+	}
+	return &BoundListeners{tcp: tcpListener, udp: udpConn, boundAddr: boundAddr}, nil
+}
+
 // Start serves until ctx ends, Close is called, or a listener fails. Both
 // sockets are released when it returns.
 func (s *Server) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	bound, err := s.Listen()
+	if err != nil {
+		return err
+	}
+	return s.Serve(ctx, bound)
+}
 
-	addr := s.addr
-	if addr == "" {
-		addr = ":domain"
+// Serve serves DNS traffic on pre-bound TCP and UDP sockets until ctx ends,
+// Close is called, or a listener fails. Both sockets are released when Serve
+// returns.
+func (s *Server) Serve(ctx context.Context, bound *BoundListeners) error {
+	if bound == nil || bound.tcp == nil || bound.udp == nil {
+		return errors.New("dns: nil bound listeners")
+	}
+	if err := ctx.Err(); err != nil {
+		_ = bound.Close()
+		return err
 	}
 
-	// Register before binding, so Close reaches this call however early it runs.
+	// Register before serving, so Close reaches this call however early it runs.
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	done := make(chan struct{})
 	s.mu.Lock()
 	if s.done != nil {
 		s.mu.Unlock()
+		_ = bound.Close()
 		return errors.New("dns: server already started")
 	}
 	s.stop, s.done, s.stopErr = stop, done, nil
@@ -213,10 +264,7 @@ func (s *Server) Start(ctx context.Context) error {
 		close(done)
 	}()
 
-	tcpListener, udpConn, boundAddr, err := listenUDPAndTCP(addr)
-	if err != nil {
-		return err
-	}
+	tcpListener, udpConn, boundAddr := bound.tcp, bound.udp, bound.boundAddr
 	// The servers close their own sockets; this covers one that never started.
 	defer func() {
 		_ = udpConn.Close()

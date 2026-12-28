@@ -19,6 +19,9 @@ service Proxy{
   // client with their true source IP:port. Separate from Proxy for full wire
   // backward compatibility with older clients and servers.
   rpc ProxyPacket(stream PacketFrame) returns (stream PacketFrame) {};
+  // Ping verifies client authentication and server responsiveness with a real
+  // round trip without consuming proxy session or DNS admission capacity.
+  rpc Ping(PingRequest) returns (PingResponse) {};
 }
 
 enum PacketStatus {
@@ -145,3 +148,7 @@ message DnsExchangeResponse {
   // A complete DNS response in RFC 1035 wire format, without TCP framing.
   bytes wire_response = 1;
 }
+
+message PingRequest {}
+
+message PingResponse {}

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync/atomic"
@@ -9,8 +10,11 @@ import (
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	quictransport "github.com/SuzukiHonoka/spaceship/v2/internal/transport/quic"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
+	proto "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/status"
 )
 
 // ProxyPool is the tag legacy server_addr and uuid register under.
@@ -174,6 +178,48 @@ func ProbeContext(ctx context.Context, tag string) error {
 	}
 	defer func() { _ = client.Close() }()
 	return EnsureReadyContext(ctx, client)
+}
+
+// PingContext performs a real authenticated round trip to the server behind
+// tag. Unlike ProbeContext (which returns immediately when a pooled connection
+// already appears Ready/alive), PingContext actually exchanges frames with the
+// server, catching dead/half-open connections and auth rejections.
+//
+// Against older servers that do not implement Ping (codes.Unimplemented), it
+// falls back to an authenticated early-admission round trip (Admit), and
+// finally to EnsureReadyContext for servers predating early admission.
+func PingContext(ctx context.Context, tag string) error {
+	c, err := NewNamed(tag)
+	if err != nil {
+		return err
+	}
+	_, err = c.Ping(ctx, &proto.PingRequest{})
+	if err == nil {
+		_ = c.Close()
+		return nil
+	}
+	if status.Code(err) != codes.Unimplemented {
+		_ = c.Close()
+		return err
+	}
+	// Fallback for servers that predate Ping: Admit takes ownership of c and
+	// releases it on failure or when the returned session is closed.
+	sess, admitErr := c.Admit(ctx)
+	if admitErr == nil {
+		_ = sess.Close()
+		return nil
+	}
+	if errors.Is(admitErr, ErrEarlyAdmitUnavailable) {
+		// Admit already released c; check out a fresh handle for the legacy
+		// transport-readiness fallback.
+		c2, err2 := NewNamed(tag)
+		if err2 != nil {
+			return err2
+		}
+		defer func() { _ = c2.Close() }()
+		return EnsureReadyContext(ctx, c2)
+	}
+	return admitErr
 }
 
 // InitOutbounds replaces every named pool. On failure the previous registry

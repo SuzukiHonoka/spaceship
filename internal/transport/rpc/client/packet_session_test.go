@@ -93,6 +93,9 @@ func (m *mockPacketProxyClient) Proxy(context.Context, ...grpc.CallOption) (grpc
 func (m *mockPacketProxyClient) ProxyPacket(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[proto.PacketFrame, proto.PacketFrame], error) {
 	return m.proxyPacketFn(ctx, opts...)
 }
+func (m *mockPacketProxyClient) Ping(context.Context, *proto.PingRequest, ...grpc.CallOption) (*proto.PingResponse, error) {
+	return &proto.PingResponse{}, nil
+}
 
 func TestDialPacketSessionErrorsAndLegacyFallback(t *testing.T) {
 	resetPacketSessionLegacy()

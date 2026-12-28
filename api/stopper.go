@@ -33,6 +33,7 @@ func (l *Launcher) listenSignal(ctx context.Context) error {
 		return ctx.Err()
 	}
 	log.Println("signal arrived")
+	l.markStopping()
 	l.armForceExit()
 	return ErrSignalArrived
 }

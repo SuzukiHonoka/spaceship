@@ -15,6 +15,7 @@ type serviceSnapshot struct {
 	dnsExchange string
 	proxy       string
 	proxyPacket string
+	ping        string
 }
 
 func newServiceSnapshot(name string, epoch uint64) *serviceSnapshot {
@@ -28,6 +29,7 @@ func newServiceSnapshot(name string, epoch uint64) *serviceSnapshot {
 		dnsExchange: "/" + name + "/DnsExchange",
 		proxy:       "/" + name + "/Proxy",
 		proxyPacket: "/" + name + "/ProxyPacket",
+		ping:        "/" + name + "/Ping",
 	}
 }
 
@@ -83,6 +85,8 @@ func GetMethodName(method string) string {
 		return snap.proxy
 	case "ProxyPacket":
 		return snap.proxyPacket
+	case "Ping":
+		return snap.ping
 	default:
 		return fmt.Sprintf("/%s/%s", snap.serviceName, method)
 	}
@@ -106,4 +110,9 @@ func GetProxyMethodName() string {
 // GetProxyPacketMethodName returns the full method name for ProxyPacket.
 func GetProxyPacketMethodName() string {
 	return serviceCfg.Load().proxyPacket
+}
+
+// GetPingMethodName returns the full method name for Ping.
+func GetPingMethodName() string {
+	return serviceCfg.Load().ping
 }

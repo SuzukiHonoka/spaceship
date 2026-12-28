@@ -274,7 +274,7 @@ func (s *Server) serveStream(conn *qgo.Conn, str *qgo.Stream, mux *datagramMux, 
 		dgID = id
 	}
 	headerDone()
-	if op != opDNS {
+	if op != opDNS && op != opPing {
 		// Proxy streams may idle as long as the carried session does; the
 		// handlers own their own timeouts.
 		_ = str.SetReadDeadline(time.Time{})
@@ -298,6 +298,8 @@ func (s *Server) serveStream(conn *qgo.Conn, str *qgo.Stream, mux *datagramMux, 
 		ss.finish(s.cfg.Handler.ProxyPacket(ss), true)
 	case opDNS:
 		s.serveDNS(ctx, str)
+	case opPing:
+		s.servePing(ctx, str)
 	default:
 		// A newer client asking for an operation this server lacks degrades
 		// the same way an unknown gRPC method does.
@@ -323,4 +325,9 @@ func (s *Server) serveDNS(ctx context.Context, str *qgo.Stream) {
 		}
 	}
 	ss.finish(err, false)
+}
+
+func (s *Server) servePing(ctx context.Context, str *qgo.Stream) {
+	ss := &serverStream[proxy.PingRequest, proxy.PingResponse]{stream: newStream(str), ctx: ctx}
+	ss.finish(nil, false)
 }

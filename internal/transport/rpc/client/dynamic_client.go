@@ -29,6 +29,7 @@ type DynamicProxyClient struct {
 	dnsExchangeName       string
 	proxyMethodName       string
 	proxyPacketMethodName string
+	pingMethodName        string
 }
 
 // Ensure DynamicProxyClient implements proto.ProxyClient interface
@@ -43,6 +44,7 @@ func NewDynamicProxyClient(conn grpc.ClientConnInterface) *DynamicProxyClient {
 		dnsExchangeName:       rpc.GetDnsExchangeMethodName(),
 		proxyMethodName:       rpc.GetProxyMethodName(),
 		proxyPacketMethodName: rpc.GetProxyPacketMethodName(),
+		pingMethodName:        rpc.GetPingMethodName(),
 	}
 }
 
@@ -98,4 +100,18 @@ func (c *DynamicProxyClient) ProxyPacket(ctx context.Context, opts ...grpc.CallO
 	}
 
 	return &grpc.GenericClientStream[proto.PacketFrame, proto.PacketFrame]{ClientStream: stream}, nil
+}
+
+// Ping calls Ping using the configured service name.
+func (c *DynamicProxyClient) Ping(ctx context.Context, in *proto.PingRequest, opts ...grpc.CallOption) (*proto.PingResponse, error) {
+	methodName := c.pingMethodName
+	if methodName == "" {
+		methodName = rpc.GetPingMethodName()
+	}
+	out := new(proto.PingResponse)
+	err := c.conn.Invoke(ctx, methodName, in, out, withStaticMethod(opts)...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

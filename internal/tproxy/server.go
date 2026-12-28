@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
@@ -35,6 +36,9 @@ type Server struct {
 	resolveDestination destinationResolver
 	resolveRoute       routeResolver
 	dialReply          replyDialer
+	verifyLowPort      func() error
+	now                func() time.Time
+	warnInterval       time.Duration
 
 	mu            sync.Mutex
 	tcpListener   net.Listener
@@ -45,6 +49,13 @@ type Server struct {
 	closed        bool
 	handlers      sync.WaitGroup
 	slots         *semaphore.Weighted
+
+	activeTCP          atomic.Int64
+	tcpLimitReached    atomic.Uint64
+	tcpLimitWarn       warnGate
+	activeUDP          atomic.Int64
+	udpSessionsEvicted atomic.Uint64
+	udpEvictWarn       warnGate
 
 	udp *udpManager
 
@@ -75,6 +86,7 @@ func New(ctx context.Context, cfg *Config) (*Server, error) {
 		cfg:                normalized,
 		resolveDestination: localDestination,
 		dialReply:          dialTransparentUDP,
+		verifyLowPort:      VerifyLowPortBind,
 		conns:              make(map[net.Conn]struct{}),
 		slots:              semaphore.NewWeighted(int64(normalized.MaxConnections)),
 		closeDone:          make(chan struct{}),
@@ -83,12 +95,12 @@ func New(ctx context.Context, cfg *Config) (*Server, error) {
 	return s, nil
 }
 
-// ListenAndServe binds the configured TCP and/or UDP TPROXY sockets on addr
-// and serves until ctx is canceled, Close is called, or a fatal listener error
-// occurs.
-func (s *Server) ListenAndServe(addr string) error {
+// Listen binds the configured TCP and/or UDP TPROXY sockets on addr without
+// starting the serve loops. Callers such as Launcher use Listen followed by
+// Serve so startup readiness notifications wait until all sockets are bound.
+func (s *Server) Listen(addr string) (net.Listener, *net.UDPConn, error) {
 	if !Supported() {
-		return ErrUnsupported
+		return nil, nil, ErrUnsupported
 	}
 
 	var (
@@ -101,7 +113,7 @@ func (s *Server) ListenAndServe(addr string) error {
 	if s.cfg.Network.tcpEnabled() {
 		tcpLn, err = listenTCP(s.ctx, addr)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		// If the caller asked for an ephemeral port (:0) in dual-protocol mode,
 		// bind UDP to the same port so one TPROXY rule set can target both.
@@ -118,10 +130,21 @@ func (s *Server) ListenAndServe(addr string) error {
 			if tcpLn != nil {
 				_ = tcpLn.Close()
 			}
-			return err
+			return nil, nil, err
 		}
 	}
 
+	return tcpLn, udpConn, nil
+}
+
+// ListenAndServe binds the configured TCP and/or UDP TPROXY sockets on addr
+// and serves until ctx is canceled, Close is called, or a fatal listener error
+// occurs.
+func (s *Server) ListenAndServe(addr string) error {
+	tcpLn, udpConn, err := s.Listen(addr)
+	if err != nil {
+		return err
+	}
 	return s.serve(tcpLn, udpConn)
 }
 
@@ -156,6 +179,11 @@ func (s *Server) serve(tcpLn net.Listener, udpConn *net.UDPConn) error {
 	case udpConn != nil:
 		log.Printf("tproxy: listening at udp %s", udpConn.LocalAddr())
 	}
+	if udpConn != nil {
+		s.checkLowPortBind()
+	}
+	activeServer.Store(s)
+	defer activeServer.CompareAndSwap(s, nil)
 
 	watchDone := make(chan struct{})
 	go func() {
@@ -237,11 +265,27 @@ func (s *Server) attachListeners(tcpLn net.Listener, udpConn *net.UDPConn) error
 	return nil
 }
 
+func (s *Server) checkLowPortBind() {
+	if s.verifyLowPort == nil {
+		return
+	}
+	if err := s.verifyLowPort(); err != nil {
+		log.Printf(
+			"tproxy: WARNING %v; UDP replies from privileged remote ports (such as QUIC/443, DNS/53, NTP/123) "+
+				"will fail until CAP_NET_BIND_SERVICE is granted or net.ipv4.ip_unprivileged_port_start is lowered",
+			err,
+		)
+	}
+}
+
 func (s *Server) acceptLoop(listener net.Listener) error {
 	var delay time.Duration
 	for {
-		if err := s.slots.Acquire(s.ctx, 1); err != nil {
-			return err
+		if !s.slots.TryAcquire(1) {
+			s.noteTCPLimitReached()
+			if err := s.slots.Acquire(s.ctx, 1); err != nil {
+				return err
+			}
 		}
 
 		conn, err := listener.Accept()
@@ -305,6 +349,7 @@ func (s *Server) registerConn(conn net.Conn) bool {
 		return false
 	}
 	s.conns[conn] = struct{}{}
+	s.activeTCP.Add(1)
 	s.handlers.Add(1)
 	return true
 }
@@ -313,6 +358,7 @@ func (s *Server) finishConn(conn net.Conn) {
 	s.mu.Lock()
 	delete(s.conns, conn)
 	s.mu.Unlock()
+	s.activeTCP.Add(-1)
 	s.slots.Release(1)
 	s.handlers.Done()
 }

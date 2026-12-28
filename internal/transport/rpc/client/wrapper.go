@@ -94,6 +94,7 @@ func (w *ConnWrapper) proxyClient() *DynamicProxyClient {
 			dnsExchangeName:       dnsExchange,
 			proxyMethodName:       proxy,
 			proxyPacketMethodName: rpc.GetProxyPacketMethodName(),
+			pingMethodName:        rpc.GetPingMethodName(),
 		},
 	}
 	w.cachedClient.Store(built)

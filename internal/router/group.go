@@ -166,6 +166,12 @@ func groupTarget(name string) (leaf, failoverGroup, failoverMember string, isGro
 	return "", "", "", true, fmt.Errorf("outbound group %q is too deep", name)
 }
 
+// ResolveOutboundTag walks any outbound group name to the active leaf pool tag
+// it would dial right now. Non-group tags are returned unchanged.
+func ResolveOutboundTag(tag string) (string, error) {
+	return resolveDialTag(tag)
+}
+
 // resolveDialTag is the pool tag a probe or dial should use. A group name is
 // walked to its current leaf. Anything else is returned unchanged.
 func resolveDialTag(tag string) (string, error) {

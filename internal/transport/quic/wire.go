@@ -46,6 +46,7 @@ const (
 	opPacket  byte = 2
 	opDNS     byte = 3
 	opControl byte = 4 // reserved for a future control channel
+	opPing    byte = 5
 
 	streamHeaderLen = 2 + 16
 

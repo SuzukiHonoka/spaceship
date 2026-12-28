@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -159,4 +160,80 @@ func (l *Launcher) ProbeOutbounds(ctx context.Context) []OutboundProbe {
 // OutboundGroups lists the outbound groups and their active members.
 func (l *Launcher) OutboundGroups() []router.GroupInfo {
 	return router.Groups()
+}
+
+// ReadinessResult reports whether local listeners are bound and, in client
+// mode, whether the tunnel server responds to an authenticated round trip.
+type ReadinessResult struct {
+	Status    string  `json:"status"`
+	Ready     bool    `json:"ready"`
+	Outbound  string  `json:"outbound,omitempty"`
+	LatencyMs float64 `json:"latency_ms,omitempty"`
+	Error     string  `json:"error,omitempty"`
+}
+
+// CheckReady verifies that all configured listeners are up and, when outbound
+// pools are present, performs a real authenticated round trip to the active
+// tunnel server (or the requested outbound tag/group).
+func (l *Launcher) CheckReady(ctx context.Context, outbound string) ReadinessResult {
+	if !l.Ready() {
+		return ReadinessResult{
+			Status: "not_ready",
+			Ready:  false,
+			Error:  "listeners not ready",
+		}
+	}
+
+	pools := rpcClient.PoolTags()
+	if outbound == "" && len(pools) == 0 {
+		// Server role (or no tunnel pools configured): bound listeners suffice.
+		return ReadinessResult{
+			Status: "ready",
+			Ready:  true,
+		}
+	}
+
+	var (
+		tag string
+		err error
+	)
+	if outbound != "" {
+		tag, err = router.ResolveOutboundTag(outbound)
+		if err != nil {
+			return ReadinessResult{
+				Status:   "not_ready",
+				Ready:    false,
+				Outbound: outbound,
+				Error:    err.Error(),
+			}
+		}
+	} else {
+		def := router.DefaultOutbound()
+		if resolved, rerr := router.ResolveOutboundTag(def); rerr == nil && slices.Contains(pools, resolved) {
+			tag = resolved
+		} else if len(pools) > 0 {
+			tag = pools[0]
+		} else {
+			tag = def
+		}
+	}
+
+	start := time.Now()
+	pingErr := rpcClient.PingContext(ctx, tag)
+	latencyMs := float64(time.Since(start).Microseconds()) / 1000
+	if pingErr != nil {
+		return ReadinessResult{
+			Status:    "not_ready",
+			Ready:     false,
+			Outbound:  tag,
+			LatencyMs: latencyMs,
+			Error:     pingErr.Error(),
+		}
+	}
+	return ReadinessResult{
+		Status:    "ready",
+		Ready:     true,
+		Outbound:  tag,
+		LatencyMs: latencyMs,
+	}
 }

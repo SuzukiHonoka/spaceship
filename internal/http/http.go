@@ -69,7 +69,20 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) ListenAndServe(_, addr string) error {
-	log.Printf("http: listening at %s", addr)
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return s.Serve(l)
+}
+
+// Serve serves HTTP proxy traffic on an already-bound listener until s.ctx ends
+// or Close is called.
+func (s *Server) Serve(l net.Listener) error {
+	if l == nil {
+		return net.ErrClosed
+	}
+	log.Printf("http: listening at %s", l.Addr())
 	handlerFunc := func() http.Handler {
 		if len(s.config.Credentials) > 0 {
 			return s.proxyAuth(http.HandlerFunc(s.Handle))
@@ -78,13 +91,14 @@ func (s *Server) ListenAndServe(_, addr string) error {
 	}()
 
 	srv := &http.Server{
-		Addr:              addr,
+		Addr:              l.Addr().String(),
 		Handler:           handlerFunc,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		_ = l.Close()
 		return nil
 	}
 	s.srv = srv
@@ -93,7 +107,7 @@ func (s *Server) ListenAndServe(_, addr string) error {
 	// Create error channel for server errors
 	serverErr := make(chan error, 1)
 	go func() {
-		serverErr <- srv.ListenAndServe()
+		serverErr <- srv.Serve(l)
 	}()
 
 	// Wait for context done or server error

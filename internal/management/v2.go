@@ -30,6 +30,8 @@ const (
 	maxConnectionsLimit = transport.MaxTrackerMaxActive
 	// probeTimeout bounds POST /api/outbounds/probe.
 	probeTimeout = 8 * time.Second
+	// readyTimeout bounds GET /api/ready (stays below the 10s server writeTimeout).
+	readyTimeout = 5 * time.Second
 	// reloadTimeout bounds POST /api/routes/reload.
 	reloadTimeout = 60 * time.Second
 )
@@ -193,6 +195,19 @@ func (s *server) handleProbeOutbounds(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
 	defer cancel()
 	writeJSON(w, http.StatusOK, s.ctrl.ProbeOutbounds(ctx))
+}
+
+// GET /api/ready[?outbound=<tag>]
+func (s *server) handleReady(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
+	defer cancel()
+	outbound := r.URL.Query().Get("outbound")
+	res := s.ctrl.CheckReady(ctx, outbound)
+	status := http.StatusOK
+	if !res.Ready {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, res)
 }
 
 // eventHub bounds the number of event streams and lets the server wait for
