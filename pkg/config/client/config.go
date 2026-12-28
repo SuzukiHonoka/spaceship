@@ -13,6 +13,8 @@ type Client struct {
 	ListenHttp      string    `json:"listen_http,omitempty"`
 	ListenRedirect  string    `json:"listen_redirect,omitempty"` // Linux TCP transparent REDIRECT listener
 	Redirect        *Redirect `json:"redirect,omitempty"`
+	ListenTPROXY    string    `json:"listen_tproxy,omitempty"` // Linux TCP+UDP transparent TPROXY listener
+	TPROXY          *TPROXY   `json:"tproxy,omitempty"`
 	TUN             *TUN      `json:"tun,omitempty"`
 	ListenDns       string    `json:"listen_dns,omitempty"`
 	BasicAuth       []string  `json:"basic_auth,omitempty"` // user:password
@@ -110,6 +112,38 @@ type Redirect struct {
 	//
 	// When TUN is also enabled its mark is inherited; setting a different value
 	// here is rejected because a process has exactly one outbound mark.
+	BypassMark *uint32 `json:"bypass_mark,omitempty"`
+}
+
+// TPROXY configures the Linux transparent TPROXY listener (IP_TRANSPARENT /
+// IP_RECVORIGDSTADDR) for TCP and UDP traffic. Zero-valued limits select safe
+// built-in defaults.
+type TPROXY struct {
+	// Network selects which transport protocols to serve: "" or "both"
+	// (default, TCP + UDP), "tcp" (TCP only), or "udp" (UDP only).
+	Network string `json:"network,omitempty"`
+	// MaxConnections bounds accepted TCP sessions and their proxy goroutines.
+	MaxConnections int `json:"max_connections,omitempty"`
+	// MaxUDPSessions bounds concurrent UDP sessions. At the cap, a new flow
+	// replaces the least recently active UDP session.
+	MaxUDPSessions int `json:"max_udp_sessions,omitempty"`
+	// UDPIdleTimeoutSeconds closes an idle UDP session after this many seconds
+	// without traffic in either direction. Zero selects 60s.
+	UDPIdleTimeoutSeconds int `json:"udp_idle_timeout_seconds,omitempty"`
+	// UDPMapping selects RFC 4787 UDP NAT mapping behavior: "eim" (default,
+	// Endpoint-Independent Mapping / Full Cone), "ad" (Address-Dependent), or
+	// "apd" (Address-and-Port-Dependent / 4-tuple).
+	UDPMapping string `json:"udp_mapping,omitempty"`
+	// UDPFiltering selects RFC 4787 UDP NAT filtering behavior: "eif" (default,
+	// Endpoint-Independent Filtering / Full Cone), "ad" (Address-Dependent), or
+	// "apd" (Address-and-Port-Dependent).
+	UDPFiltering string `json:"udp_filtering,omitempty"`
+	// BypassMark is applied with SO_MARK to Spaceship's own outbound sockets
+	// and transparent UDP reply sockets so OUTPUT-chain mangle rules can exempt
+	// them with `-m mark`. Omitting the field enables the default mark (21328 /
+	// 0x5350); setting it to 0 disables marking explicitly. When TUN or
+	// redirect also configures an explicit mark, conflicting values are
+	// rejected because a process has exactly one outbound mark.
 	BypassMark *uint32 `json:"bypass_mark,omitempty"`
 }
 

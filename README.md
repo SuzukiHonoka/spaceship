@@ -197,6 +197,111 @@ SPACESHIP_REDIRECT_INTEGRATION_IPV6=1 \
 go test -count=1 -run '^TestNetfilterRedirectIntegration$' ./internal/redirect
 ```
 
+## Linux Transparent Proxy (TPROXY)
+
+On Linux, a client can transparently intercept both **TCP and UDP** traffic
+without NAT rewriting using the netfilter `TPROXY` target (`IP_TRANSPARENT` /
+`IPV6_TRANSPARENT` and `IP_RECVORIGDSTADDR` / `IPV6_RECVORIGDSTADDR`). Enable
+the listener with `listen_tproxy`:
+
+```json
+{
+  "role": "client",
+  "server_addr": "tunnel.example.com:443",
+  "tls": true,
+  "uuid": "00000000-0000-0000-0000-000000000001",
+  "listen_tproxy": "0.0.0.0:12346",
+  "tproxy": {
+    "network": "both",
+    "max_connections": 1024,
+    "max_udp_sessions": 1024,
+    "udp_idle_timeout_seconds": 60,
+    "udp_mapping": "eim",
+    "udp_filtering": "eif",
+    "bypass_mark": 21328
+  }
+}
+```
+
+- **TCP**: The listener binds with `IP_TRANSPARENT` (and `IPV6_TRANSPARENT` on
+  IPv6 / dual-stack sockets). Because `TPROXY` does not rewrite the packet
+  destination, each accepted socket's local address is already the original
+  destination. Spaceship peeks HTTP/1 `Host` and TLS 1.0–1.3 SNI using the same
+  routing and replay rules as `listen_redirect` and TUN.
+- **UDP**: The listener binds with `IP_TRANSPARENT` and `IP_RECVORIGDSTADDR`
+  (and `IPV6_RECVORIGDSTADDR` on IPv6 / dual-stack sockets) to recover the
+  original destination from ancillary control messages. The first datagram of a
+  flow is sniffed for QUIC v1/v2 Initial SNI and pinned so subsequent
+  short-header packets stay on the same egress. Replies are sent back to the
+  client from connected `IP_TRANSPARENT` sockets bound to the remote peer's
+  non-local address (`SO_REUSEADDR` + `SO_REUSEPORT` + `bypass_mark`), supporting
+  RFC 4787 `eim` (Full Cone, default), `ad`, and `apd` NAT mapping/filtering as
+  well as automatic legacy 4-tuple fallback.
+- `tproxy.network` selects `"both"` (default, TCP + UDP on the same port),
+  `"tcp"`, or `"udp"`.
+- `tproxy.max_connections` (default `1024`, max `65536`) bounds concurrent TCP
+  sessions; `tproxy.max_udp_sessions` (default `1024`, max `65536`) bounds
+  concurrent UDP sessions with LRU eviction when full. The `tproxy` section is
+  rejected without `listen_tproxy`.
+- `tproxy.bypass_mark` defaults to decimal `21328` (`0x5350`) and is applied
+  with `SO_MARK` to Spaceship's outbound sockets and transparent UDP reply
+  sockets so `OUTPUT` mangle rules can exempt them. Setting `0` disables marking
+  explicitly; conflicting explicit marks across `tun`, `redirect`, and `tproxy`
+  are rejected.
+
+Binding `IP_TRANSPARENT` requires `CAP_NET_ADMIN` (or `CAP_NET_RAW`; setting
+`SO_MARK` requires `CAP_NET_ADMIN`). TPROXY requires a policy routing rule and
+local delivery route so marked packets enter `PREROUTING` for local socket
+delivery:
+
+```shell
+# Policy routing for TPROXY mark 1
+ip rule add fwmark 1 lookup 100
+ip route add local 0.0.0.0/0 dev lo table 100
+
+# LAN gateway (PREROUTING) example: adapt interface, exclusions, and port
+iptables -t mangle -N SPACESHIP_TPROXY
+iptables -t mangle -A SPACESHIP_TPROXY -d 127.0.0.0/8 -j RETURN
+iptables -t mangle -A SPACESHIP_TPROXY -m addrtype --dst-type LOCAL -j RETURN
+iptables -t mangle -A SPACESHIP_TPROXY -p tcp -j TPROXY --on-port 12346 --tproxy-mark 1
+iptables -t mangle -A SPACESHIP_TPROXY -p udp -j TPROXY --on-port 12346 --tproxy-mark 1
+iptables -t mangle -A PREROUTING -i lan0 -j SPACESHIP_TPROXY
+```
+
+For locally originated traffic, add an `OUTPUT` mangle chain that exempts
+`bypass_mark` (`0x5350/0xffffffff`), local destinations, and the tunnel server
+IPs, then marks remaining TCP/UDP traffic with `--set-mark 1` so the kernel
+reroutes it over `lo` into `PREROUTING`:
+
+```shell
+iptables -t mangle -N SPACESHIP_LOCAL_TPROXY
+iptables -t mangle -A SPACESHIP_LOCAL_TPROXY -m mark --mark 0x5350/0xffffffff -j RETURN
+iptables -t mangle -A SPACESHIP_LOCAL_TPROXY -d 127.0.0.0/8 -j RETURN
+iptables -t mangle -A SPACESHIP_LOCAL_TPROXY -m addrtype --dst-type LOCAL -j RETURN
+iptables -t mangle -A SPACESHIP_LOCAL_TPROXY -d 192.0.2.10/32 -j RETURN
+iptables -t mangle -A SPACESHIP_LOCAL_TPROXY -p tcp -j MARK --set-mark 1
+iptables -t mangle -A SPACESHIP_LOCAL_TPROXY -p udp -j MARK --set-mark 1
+iptables -t mangle -A OUTPUT -j SPACESHIP_LOCAL_TPROXY
+
+iptables -t mangle -A PREROUTING -i lo -p tcp -m mark --mark 1 -j TPROXY --on-port 12346 --tproxy-mark 1
+iptables -t mangle -A PREROUTING -i lo -p udp -m mark --mark 1 -j TPROXY --on-port 12346 --tproxy-mark 1
+```
+
+For IPv6, set `"ipv6": true`, listen on `[::]:12346`, and add equivalent
+`ip -6 rule`, `ip -6 route add local ::/0 dev lo table 100`, and `ip6tables`
+rules.
+
+On a Linux host with `unshare`, `ip`, and `iptables`, run the opt-in isolated
+network-namespace test to validate real `IP_TRANSPARENT`,
+`IP_RECVORIGDSTADDR`/`IPV6_RECVORIGDSTADDR`, TCP, UDP, and Full Cone reply
+delivery:
+
+```shell
+SPACESHIP_TPROXY_INTEGRATION=1 \
+SPACESHIP_TPROXY_INTEGRATION_IPV6=1 \
+go test -count=1 -run '^TestNetfilterTPROXYIntegration$' ./internal/tproxy
+```
+
 ## TUN Frontend
 
 The client can terminate IP packets from a TUN interface in its own gVisor
@@ -653,7 +758,7 @@ unchanged.
 `max_active` (default 4096, at most 65536) caps tracked active flows; flows
 beyond it are proxied but not listed. `recent` (default 512, at most 4096)
 is the ring of closed flows. A record holds the inbound (`socks5`, `http`,
-`redirect`, `tun`), network, source, target, sniffed host and protocol,
+`redirect`, `tproxy`, `tun`), network, source, target, sniffed host and protocol,
 matched rule, egress, pooled tunnel connection id, start and end times, and
 bytes sent and received. A SOCKS UDP association and a TUN UDP NAT mapping are
 one flow each, with target `*`. A kernel-spliced copy publishes its byte

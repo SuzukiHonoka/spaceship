@@ -23,6 +23,7 @@ const (
 	InboundSOCKS5   = "socks5"
 	InboundHTTP     = "http"
 	InboundRedirect = "redirect"
+	InboundTPROXY   = "tproxy"
 	InboundTUN      = "tun"
 )
 

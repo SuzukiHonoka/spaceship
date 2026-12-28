@@ -15,6 +15,7 @@ import (
 	"github.com/SuzukiHonoka/spaceship/v2/internal/redirect"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/socks"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/tproxy"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/client"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/server"
@@ -145,6 +146,9 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 	}
 	if cfg.ListenRedirect != "" && !redirect.Supported() {
 		return redirect.ErrUnsupported
+	}
+	if cfg.ListenTPROXY != "" && !tproxy.Supported() {
+		return tproxy.ErrUnsupported
 	}
 	if cfg.TUN != nil && !tun.Supported() {
 		return tun.ErrUnsupported
@@ -371,6 +375,25 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 		errGroup.Go(func() error {
 			if err := s.ListenAndServe(cfg.ListenRedirect); err != nil {
 				return fmt.Errorf("serve redirect failed: %w", err)
+			}
+			return nil
+		})
+	}
+
+	// create Linux TCP+UDP transparent TPROXY server
+	if cfg.ListenTPROXY != "" {
+		tproxyCfg, err := tproxy.FromClientConfig(cfg.TPROXY)
+		if err != nil {
+			return fmt.Errorf("configure tproxy: %w", err)
+		}
+		s, err := tproxy.New(ctx, &tproxyCfg)
+		if err != nil {
+			return fmt.Errorf("configure tproxy: %w", err)
+		}
+
+		errGroup.Go(func() error {
+			if err := s.ListenAndServe(cfg.ListenTPROXY); err != nil {
+				return fmt.Errorf("serve tproxy failed: %w", err)
 			}
 			return nil
 		})

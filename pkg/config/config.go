@@ -15,6 +15,7 @@ import (
 	"github.com/SuzukiHonoka/spaceship/v2/internal/redirect"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/router"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/socks"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/tproxy"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/forward"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc"
@@ -49,6 +50,9 @@ type MixedConfig struct {
 	// explicitly rather than defaulted, so startup treats an unusable mark as a
 	// failure instead of degrading to unmarked egress.
 	redirectMarkRequired bool
+	// tproxyMarkRequired records that tproxy.bypass_mark was configured
+	// explicitly to a non-zero value rather than defaulted.
+	tproxyMarkRequired bool
 	// tunMarkRequired records that this TUN configuration needs the outbound
 	// mark. Linux TUN always does. Android TUN does only for an explicit
 	// non-zero mark.
@@ -59,13 +63,13 @@ type MixedConfig struct {
 // outbound socket mark as a hard requirement. Linux TUN always does, because
 // policy routing would otherwise recapture its egress. Android TUN requires
 // the mark only when it is explicitly non-zero. An explicitly configured
-// redirect mark is also a stated requirement; a mark that was merely defaulted
-// may be dropped with a warning instead.
+// redirect or tproxy mark is also a stated requirement; a mark that was merely
+// defaulted may be dropped with a warning instead.
 func (c *MixedConfig) BypassMarkRequired() bool {
 	if c == nil {
 		return false
 	}
-	return c.redirectMarkRequired || c.tunMarkRequired
+	return c.redirectMarkRequired || c.tproxyMarkRequired || c.tunMarkRequired
 }
 
 const (
@@ -426,15 +430,46 @@ func (c *MixedConfig) Apply() error {
 		// Default the mark only where the listener can actually run.
 		redirectBypassMark = transport.DefaultBypassMark
 	}
+
+	// Role-check and validate the TPROXY listener identically to redirect: its
+	// bypass mark is process-global, so a server config or an inert tproxy
+	// section without listen_tproxy must be rejected before mutating globals.
+	if c.ListenTPROXY != "" && c.Role != RoleClient {
+		return errors.New("listen_tproxy is only valid for the client role")
+	}
+	var tproxyBypassMark uint32
+	tproxyMarkRequired := false
+	tproxyMarkExplicit := false
+	if c.TPROXY != nil {
+		if c.ListenTPROXY == "" {
+			return errors.New("tproxy requires listen_tproxy")
+		}
+		if _, err := tproxy.FromClientConfig(c.TPROXY); err != nil {
+			return err
+		}
+		if c.TPROXY.BypassMark != nil {
+			tproxyBypassMark = *c.TPROXY.BypassMark
+			tproxyMarkExplicit = true
+			tproxyMarkRequired = tproxyBypassMark != 0
+		}
+	}
+	if c.ListenTPROXY != "" && !tproxy.Supported() {
+		return tproxy.ErrUnsupported
+	}
+	if c.ListenTPROXY != "" && !tproxyMarkExplicit {
+		tproxyBypassMark = transport.DefaultBypassMark
+	}
+
 	c.redirectMarkRequired = redirectMarkRequired
+	c.tproxyMarkRequired = tproxyMarkRequired
 	c.tunMarkRequired = tunConfig != nil && tunConfig.BypassMarkRequired
 
 	// log mode
 	c.LogMode.Set()
 
-	// Warn about the two capture-rule configurations whose failure mode is a
-	// silent black hole rather than a startup error. Both are legitimate when
-	// the operator has arranged the matching exclusion, so neither is rejected.
+	// Warn about capture-rule configurations whose failure mode is a silent
+	// black hole rather than a startup error. Both are legitimate when the
+	// operator has arranged the matching exclusion, so neither is rejected.
 	if tunDNSHijackDisabled {
 		// Port 53 is still forwarded, just not by the Spaceship DNS RPC.
 		// Other UDP is forwarded either way, so the warning must not claim
@@ -445,12 +480,20 @@ func (c *MixedConfig) Apply() error {
 				"those queries through the authenticated DNS RPC",
 		)
 	}
-	if c.ListenRedirect != "" && tunConfig == nil && redirectBypassMark == 0 {
+	if c.ListenRedirect != "" && tunConfig == nil && redirectBypassMark == 0 && !tproxyMarkRequired {
 		log.Println(
 			"redirect: WARNING redirect.bypass_mark is disabled; an OUTPUT-chain REDIRECT " +
 				"rule must exempt Spaceship's own egress by another means, such as " +
 				"-m owner --uid-owner, or the listener will recursively capture it and " +
 				"exhaust redirect.max_connections",
+		)
+	}
+	if c.ListenTPROXY != "" && tunConfig == nil && tproxyBypassMark == 0 && !redirectMarkRequired {
+		log.Println(
+			"tproxy: WARNING tproxy.bypass_mark is disabled; an OUTPUT-chain mangle rule " +
+				"must exempt Spaceship's own egress and transparent UDP replies by another " +
+				"means, such as -m owner --uid-owner, or the listener will recursively " +
+				"capture them",
 		)
 	}
 
@@ -460,15 +503,18 @@ func (c *MixedConfig) Apply() error {
 	// capture rule before the frontend has started. Roll back this early global
 	// update if any later configuration step fails.
 	//
-	// TUN and REDIRECT share one process-wide mark. A TUN section is
+	// TUN, REDIRECT, and TPROXY share one process-wide mark. A TUN section is
 	// authoritative, including an Android mark of 0 that leaves marking off.
-	// A REDIRECT listener alongside TUN must agree. A redirect mark that was
-	// only defaulted inherits TUN's value instead of turning marking back on.
+	// Explicit marks across frontends must agree; defaulted marks yield.
 	tunMark := uint32(0)
 	if tunConfig != nil {
 		tunMark = tunConfig.BypassMark
 	}
-	bypassMark, err := resolveOutboundBypassMark(tunConfig != nil, tunMark, redirectBypassMark, redirectMarkExplicit)
+	bypassMark, err := resolveMarkCandidates(
+		markCandidate{name: "tun.bypass_mark", present: tunConfig != nil, mark: tunMark, explicit: true},
+		markCandidate{name: "redirect.bypass_mark", present: c.ListenRedirect != "", mark: redirectBypassMark, explicit: redirectMarkExplicit},
+		markCandidate{name: "tproxy.bypass_mark", present: c.ListenTPROXY != "", mark: tproxyBypassMark, explicit: tproxyMarkExplicit},
+	)
 	if err != nil {
 		return err
 	}
@@ -480,14 +526,20 @@ func (c *MixedConfig) Apply() error {
 	// deployment that never asked for one — and startup would have dropped it
 	// anyway. An explicitly configured mark, or TUN's, stays installed so
 	// startup can fail with one clear error.
-	if bypassMark != 0 && !redirectMarkRequired && tunConfig == nil {
+	if bypassMark != 0 && !c.BypassMarkRequired() {
 		if err := transport.VerifyBypassMark(); err != nil {
+			frontend := "redirect"
+			setting := "redirect.bypass_mark"
+			if c.ListenRedirect == "" && c.ListenTPROXY != "" {
+				frontend = "tproxy"
+				setting = "tproxy.bypass_mark"
+			}
 			log.Printf(
-				"redirect: WARNING cannot apply the default outbound socket mark %#x (%v); "+
-					"continuing unmarked. An OUTPUT-chain REDIRECT rule must exempt "+
+				"%s: WARNING cannot apply the default outbound socket mark %#x (%v); "+
+					"continuing unmarked. An OUTPUT-chain capture rule must exempt "+
 					"Spaceship's own egress by another means, such as -m owner --uid-owner. "+
-					"Set redirect.bypass_mark explicitly to require it, or to 0 to silence this",
-				bypassMark, err,
+					"Set %s explicitly to require it, or to 0 to silence this",
+				frontend, bypassMark, err, setting,
 			)
 			bypassMark = 0
 			transport.SetBypassMark(0)
@@ -739,37 +791,69 @@ func (c *MixedConfig) Apply() error {
 	return nil
 }
 
-// resolveOutboundBypassMark chooses the process-wide SO_MARK.
-//
-// A missing TUN section lets the redirect setting decide, including an
-// explicit 0. A present TUN section is authoritative: Linux supplies a
-// non-zero mark, and Android may supply 0 to leave marking off. An explicit
-// redirect mark must match. A redirect mark that was only defaulted yields.
-func resolveOutboundBypassMark(tunPresent bool, tunMark, redirectMark uint32, redirectExplicit bool) (uint32, error) {
-	if !tunPresent {
-		return redirectMark, nil
-	}
-	switch {
-	case redirectMark == tunMark:
-		return tunMark, nil
-	case redirectExplicit && tunMark != 0 && redirectMark == 0:
-		// Disabling is as much a disagreement with a required TUN mark as
-		// naming a different value. Linux TUN cannot run unmarked.
+type markCandidate struct {
+	name     string
+	present  bool
+	mark     uint32
+	explicit bool
+}
+
+// resolveMarkCandidates chooses the single process-wide SO_MARK across all
+// enabled transparent frontends. Explicit marks (and TUN when present) are
+// authoritative and must agree; defaulted marks yield to them.
+func resolveMarkCandidates(candidates ...markCandidate) (uint32, error) {
+	var (
+		hasExplicit bool
+		chosen      markCandidate
+	)
+	for _, cand := range candidates {
+		if !cand.present || !cand.explicit {
+			continue
+		}
+		if !hasExplicit {
+			chosen = cand
+			hasExplicit = true
+			continue
+		}
+		if cand.mark == chosen.mark {
+			continue
+		}
+		if chosen.mark != 0 && cand.mark == 0 {
+			return 0, fmt.Errorf(
+				"%s 0 cannot disable marking while %s %#x requires it: "+
+					"a process has exactly one outbound socket mark",
+				cand.name,
+				chosen.name,
+				chosen.mark,
+			)
+		}
 		return 0, fmt.Errorf(
-			"redirect.bypass_mark 0 cannot disable marking while tun.bypass_mark %#x "+
-				"requires it: a process has exactly one outbound socket mark",
-			tunMark,
-		)
-	case redirectExplicit:
-		return 0, fmt.Errorf(
-			"redirect.bypass_mark %#x conflicts with tun.bypass_mark %#x: "+
+			"%s %#x conflicts with %s %#x: "+
 				"a process has exactly one outbound socket mark",
-			redirectMark,
-			tunMark,
+			cand.name,
+			cand.mark,
+			chosen.name,
+			chosen.mark,
 		)
-	default:
-		return tunMark, nil
 	}
+	if hasExplicit {
+		return chosen.mark, nil
+	}
+	for _, cand := range candidates {
+		if cand.present {
+			return cand.mark, nil
+		}
+	}
+	return 0, nil
+}
+
+// resolveOutboundBypassMark chooses the process-wide SO_MARK for TUN and
+// redirect. Kept for direct unit test coverage alongside resolveMarkCandidates.
+func resolveOutboundBypassMark(tunPresent bool, tunMark, redirectMark uint32, redirectExplicit bool) (uint32, error) {
+	return resolveMarkCandidates(
+		markCandidate{name: "tun.bypass_mark", present: tunPresent, mark: tunMark, explicit: true},
+		markCandidate{name: "redirect.bypass_mark", present: true, mark: redirectMark, explicit: redirectExplicit},
+	)
 }
 
 // routesHasDefault reports whether any route is a catch-all default rule.
