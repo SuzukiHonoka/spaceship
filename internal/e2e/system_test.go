@@ -303,6 +303,7 @@ func startSystemClient(t *testing.T, serverAddr, certPath, clientUUID string, ep
 		{"tcp", ep.socks},
 		{"unix", ep.socksUnix},
 		{"tcp", ep.http},
+		{"tcp", ep.dns},
 	} {
 		if err := listenerReadyNetwork(l.network, l.addr, 30*time.Second); err != nil {
 			select {
@@ -603,32 +604,36 @@ func TestSystem_HTTPProxyPlainRequest(t *testing.T) {
 	}
 }
 
-// TestSystem_DNSFrontEndResolvesThroughTunnel covers the local DNS server: a
-// query reaches the far-end server over the tunnel, which asks its configured
-// upstream resolver.
+// TestSystem_DNSFrontEndResolvesThroughTunnel covers the local DNS server over
+// both UDP and TCP: a query reaches the far-end server over the tunnel, which
+// asks its configured upstream resolver.
 func TestSystem_DNSFrontEndResolvesThroughTunnel(t *testing.T) {
 	ep := startSystem(t)
 
-	m := new(mdns.Msg)
-	m.SetQuestion("known.test.", mdns.TypeA)
-	c := &mdns.Client{Timeout: 20 * time.Second}
+	for _, netName := range []string{"udp", "tcp"} {
+		t.Run(netName, func(t *testing.T) {
+			m := new(mdns.Msg)
+			m.SetQuestion("known.test.", mdns.TypeA)
+			c := &mdns.Client{Net: netName, Timeout: 20 * time.Second}
 
-	resp, _, err := c.Exchange(m, ep.dns)
-	if err != nil {
-		t.Fatalf("querying the dns front end: %v", err)
-	}
-	if resp.Rcode != mdns.RcodeSuccess {
-		t.Fatalf("rcode = %d, want success", resp.Rcode)
-	}
-	if len(resp.Answer) != 1 {
-		t.Fatalf("got %d answers, want 1", len(resp.Answer))
-	}
-	a, ok := resp.Answer[0].(*mdns.A)
-	if !ok {
-		t.Fatalf("answer type = %T, want *dns.A", resp.Answer[0])
-	}
-	if !a.A.Equal(net.ParseIP("203.0.113.7")) {
-		t.Errorf("resolved address = %v, want 203.0.113.7", a.A)
+			resp, _, err := c.Exchange(m, ep.dns)
+			if err != nil {
+				t.Fatalf("querying the dns front end (%s): %v", netName, err)
+			}
+			if resp.Rcode != mdns.RcodeSuccess {
+				t.Fatalf("rcode = %d, want success", resp.Rcode)
+			}
+			if len(resp.Answer) != 1 {
+				t.Fatalf("got %d answers, want 1", len(resp.Answer))
+			}
+			a, ok := resp.Answer[0].(*mdns.A)
+			if !ok {
+				t.Fatalf("answer type = %T, want *dns.A", resp.Answer[0])
+			}
+			if !a.A.Equal(net.ParseIP("203.0.113.7")) {
+				t.Errorf("resolved address = %v, want 203.0.113.7", a.A)
+			}
+		})
 	}
 }
 
@@ -821,14 +826,29 @@ func TestSystem_UnknownUserRejected(t *testing.T) {
 	}
 }
 
-// startTestResolver runs a DNS server over a fixed zone, standing in for the
-// upstream resolver the far-end server is configured to query.
+// startTestResolver runs a DNS server over both UDP and TCP for a fixed zone,
+// standing in for the upstream resolver the far-end server is configured to query.
 func startTestResolver(t *testing.T) string {
 	t.Helper()
 
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	var (
+		ln  net.Listener
+		pc  net.PacketConn
+		err error
+	)
+	for range 8 {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("test resolver tcp listen: %v", err)
+		}
+		pc, err = net.ListenPacket("udp", ln.Addr().String())
+		if err == nil {
+			break
+		}
+		_ = ln.Close()
+	}
 	if err != nil {
-		t.Fatalf("test resolver listen: %v", err)
+		t.Fatalf("test resolver udp listen: %v", err)
 	}
 
 	mux := mdns.NewServeMux()
@@ -857,16 +877,24 @@ func startTestResolver(t *testing.T) string {
 		_ = w.WriteMsg(m)
 	})
 
-	srv := &mdns.Server{PacketConn: pc, Handler: mux}
-	started := make(chan struct{})
-	srv.NotifyStartedFunc = func() { close(started) }
-	go func() { _ = srv.ActivateAndServe() }()
-	t.Cleanup(func() { _ = srv.Shutdown() })
+	udpSrv := &mdns.Server{PacketConn: pc, Handler: mux}
+	udpStarted := make(chan struct{})
+	udpSrv.NotifyStartedFunc = func() { close(udpStarted) }
+	go func() { _ = udpSrv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = udpSrv.Shutdown() })
 
-	select {
-	case <-started:
-	case <-time.After(10 * time.Second):
-		t.Fatal("test resolver did not start")
+	tcpSrv := &mdns.Server{Listener: ln, Handler: mux}
+	tcpStarted := make(chan struct{})
+	tcpSrv.NotifyStartedFunc = func() { close(tcpStarted) }
+	go func() { _ = tcpSrv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = tcpSrv.Shutdown() })
+
+	for _, started := range []chan struct{}{udpStarted, tcpStarted} {
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("test resolver did not start")
+		}
 	}
 	return pc.LocalAddr().String()
 }

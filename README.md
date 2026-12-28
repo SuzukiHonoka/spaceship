@@ -559,6 +559,11 @@ instead falls back to the older `DnsResolve` RPC, which still resolves through
 the tunnel but drops EDNS and non-answer sections, so existing deployments keep
 working when clients are upgraded first.
 
+`listen_dns` answers over UDP and TCP on the same address, so both ports must be
+free: the client does not start if another program, or another listener in the
+same config, already holds the TCP port. It serves up to 256 TCP connections at
+once and drops a client that stops reading its replies.
+
 General UDP is forwarded. QUIC, WebRTC, and other non-DNS flows are sessions;
 they are not answered with ICMP unreachable. With `dns_hijack` disabled, port
 53 is an ordinary UDP flow rather than the Spaceship resolver. Enable

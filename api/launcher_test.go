@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/SuzukiHonoka/spaceship/v2/internal/redirect"
+	"github.com/SuzukiHonoka/spaceship/v2/internal/testutil"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/transport"
 	"github.com/SuzukiHonoka/spaceship/v2/internal/tun"
 	"github.com/SuzukiHonoka/spaceship/v2/pkg/config"
@@ -396,12 +397,7 @@ func TestLaunchClientStartsAllListenersAndStopsCleanly(t *testing.T) {
 
 	socksAddr := pickFreeAddr(t)
 	httpAddr := pickFreeAddr(t)
-	dnsProbe, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dnsAddr := dnsProbe.LocalAddr().String()
-	_ = dnsProbe.Close()
+	dnsAddr := testutil.FreeLoopbackAddr(t) // bound for both UDP and TCP
 	sockDir, err := os.MkdirTemp("", "sp")
 	if err != nil {
 		t.Fatal(err)
@@ -435,6 +431,7 @@ func TestLaunchClientStartsAllListenersAndStopsCleanly(t *testing.T) {
 
 	waitDialable(t, socksAddr)
 	waitDialable(t, httpAddr)
+	waitDialable(t, dnsAddr)
 	l.Stop()
 
 	select {

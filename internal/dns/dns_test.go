@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/SuzukiHonoka/spaceship/v2/internal/testutil"
 	proto "github.com/SuzukiHonoka/spaceship/v2/internal/transport/rpc/proto"
 	mdns "github.com/miekg/dns"
 	"google.golang.org/grpc/codes"
@@ -15,10 +18,14 @@ import (
 )
 
 type responseRecorder struct {
-	msg *mdns.Msg
+	msg       *mdns.Msg
+	localAddr net.Addr
 }
 
 func (r *responseRecorder) LocalAddr() net.Addr {
+	if r.localAddr != nil {
+		return r.localAddr
+	}
 	return &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53}
 }
 
@@ -182,6 +189,18 @@ func TestServeDNSWritesExactRPCResponse(t *testing.T) {
 	}
 	if gotNetwork != proto.Network_UDP || !gotBlock {
 		t.Fatalf("Exchange policy = network %v, blockIPv6 %t", gotNetwork, gotBlock)
+	}
+
+	tcpRecorder := &responseRecorder{
+		localAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53},
+	}
+	s.ServeDNS(tcpRecorder, query)
+	if tcpRecorder.msg == nil || tcpRecorder.msg.Rcode != mdns.RcodeNameError ||
+		len(tcpRecorder.msg.Ns) != 1 {
+		t.Fatalf("ServeDNS(TCP) response = %+v", tcpRecorder.msg)
+	}
+	if gotNetwork != proto.Network_TCP || !gotBlock {
+		t.Fatalf("Exchange(TCP) policy = network %v, blockIPv6 %t", gotNetwork, gotBlock)
 	}
 }
 
@@ -376,24 +395,39 @@ func TestServeDNSLegacyFailureReturnsServfail(t *testing.T) {
 }
 
 func TestDNSServerStartAndClose(t *testing.T) {
-	probe, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := probe.LocalAddr().String()
-	_ = probe.Close()
-
+	addr := testutil.FreeLoopbackAddr(t)
 	s, err := NewServer(addr, false)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	s.exchanger = fakeWireExchanger{exchange: func(_ context.Context, wire []byte, _ proto.Network, _ bool) ([]byte, error) {
+	var (
+		mu       sync.Mutex
+		networks []proto.Network
+	)
+	s.exchanger = fakeWireExchanger{exchange: func(_ context.Context, wire []byte, network proto.Network, _ bool) ([]byte, error) {
+		mu.Lock()
+		networks = append(networks, network)
+		mu.Unlock()
 		q := new(mdns.Msg)
 		if err := q.Unpack(wire); err != nil {
 			return nil, err
 		}
 		resp := new(mdns.Msg)
 		resp.SetReply(q)
+		if q.Question[0].Qtype == mdns.TypeTXT {
+			// Exceed the 512-byte classic UDP limit to confirm TCP carries large replies.
+			for range 12 {
+				resp.Answer = append(resp.Answer, &mdns.TXT{
+					Hdr: mdns.RR_Header{
+						Name:   q.Question[0].Name,
+						Rrtype: mdns.TypeTXT,
+						Class:  mdns.ClassINET,
+						Ttl:    60,
+					},
+					Txt: []string{strings.Repeat("a", 80)},
+				})
+			}
+		}
 		return resp.Pack()
 	}}
 
@@ -404,12 +438,12 @@ func TestDNSServerStartAndClose(t *testing.T) {
 	}()
 
 	// Poll briefly until UDP socket is bound and answers queries.
-	client := &mdns.Client{Timeout: 500 * time.Millisecond}
+	udpClient := &mdns.Client{Net: "udp", Timeout: 500 * time.Millisecond}
 	q := new(mdns.Msg).SetQuestion("start-test.example.", mdns.TypeA)
 	var resp *mdns.Msg
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, _, err = client.Exchange(q, addr)
+		resp, _, err = udpClient.Exchange(q, addr)
 		if err == nil {
 			break
 		}
@@ -421,9 +455,66 @@ func TestDNSServerStartAndClose(t *testing.T) {
 		t.Fatalf("UDP query to started server failed: resp=%+v err=%v", resp, err)
 	}
 
+	// Verify TCP answers on the same address, carries large responses, and
+	// forwards proto.Network_TCP to the exchanger.
+	tcpClient := &mdns.Client{Net: "tcp", Timeout: 500 * time.Millisecond}
+	largeQ := new(mdns.Msg).SetQuestion("large-tcp.example.", mdns.TypeTXT)
+	tcpResp, _, err := tcpClient.Exchange(largeQ, addr)
+	if err != nil || tcpResp == nil || tcpResp.Rcode != mdns.RcodeSuccess {
+		cancel()
+		<-done
+		t.Fatalf("TCP query to started server failed: resp=%+v err=%v", tcpResp, err)
+	}
+	if len(tcpResp.Answer) != 12 {
+		cancel()
+		<-done
+		t.Fatalf("TCP response answers = %d, want 12", len(tcpResp.Answer))
+	}
+
+	// Persistent TCP connection should serve multiple sequential queries.
+	tcpConn, err := tcpClient.Dial(addr)
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("TCP dial failed: %v", err)
+	}
+	for i := range 2 {
+		qMulti := new(mdns.Msg).SetQuestion(fmt.Sprintf("multi-%d.example.", i), mdns.TypeA)
+		multiResp, _, err := tcpClient.ExchangeWithConn(qMulti, tcpConn)
+		if err != nil || multiResp == nil || multiResp.Rcode != mdns.RcodeSuccess {
+			_ = tcpConn.Close()
+			cancel()
+			<-done
+			t.Fatalf("TCP persistent query %d failed: resp=%+v err=%v", i, multiResp, err)
+		}
+	}
+	_ = tcpConn.Close()
+
+	mu.Lock()
+	var sawUDP, sawTCP bool
+	for _, n := range networks {
+		switch n {
+		case proto.Network_UDP:
+			sawUDP = true
+		case proto.Network_TCP:
+			sawTCP = true
+		}
+	}
+	mu.Unlock()
+	if !sawUDP || !sawTCP {
+		cancel()
+		<-done
+		t.Fatalf("exchanger networks sawUDP=%t sawTCP=%t, want both", sawUDP, sawTCP)
+	}
+
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("Start() after cancel = %v, want context.Canceled", err)
+	}
+
+	// Idempotent Close after shutdown.
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close() = %v", err)
 	}
 
 	// Start with invalid address returns bind error immediately.
@@ -438,4 +529,30 @@ func TestDNSServerStartAndClose(t *testing.T) {
 	if err := (&Server{}).Close(); err != nil {
 		t.Fatalf("(&Server{}).Close() = %v", err)
 	}
+}
+
+func TestDNSServerPartialBindFailureCleansUp(t *testing.T) {
+	// Occupy only the UDP port so TCP bind succeeds and UDP bind fails;
+	// Start must return an error and release the TCP listener.
+	udpBlocker, err := net.ListenPacket("udp", testutil.FreeLoopbackAddr(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udpBlocker.Close() }()
+	addr := udpBlocker.LocalAddr().String()
+
+	s, err := NewServer(addr, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(context.Background()); err == nil {
+		t.Fatal("Start() succeeded despite occupied UDP port")
+	}
+
+	// Confirm the TCP port was closed and can be bound immediately.
+	tcpCheck, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("TCP listener leaked after UDP bind failure: %v", err)
+	}
+	_ = tcpCheck.Close()
 }
