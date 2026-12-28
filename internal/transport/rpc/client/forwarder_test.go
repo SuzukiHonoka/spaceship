@@ -290,7 +290,10 @@ func TestForwarder_StartStatusesStatsAndAbort(t *testing.T) {
 		},
 	}
 	var out bytes.Buffer
-	f := NewForwarder(ctx, cancel, stream, &out, strings.NewReader("req-bytes"))
+	// The upload stays open after its payload: its EOF ends the session, and
+	// could do so before the acknowledged address reaches localAddr.
+	upload := io.MultiReader(strings.NewReader("req-bytes"), resetAfterGateReader{gate: ctx.Done(), err: io.EOF})
+	f := NewForwarder(ctx, cancel, stream, &out, upload)
 	localAddr := make(chan string, 1)
 	startDone := make(chan error, 1)
 	go func() { startDone <- f.Start("example.com:80", localAddr) }()

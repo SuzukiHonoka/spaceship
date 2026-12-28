@@ -41,6 +41,8 @@ type Client struct {
 	DoneFunc func() error
 	wrapper  *ConnWrapper
 	quic     *quictransport.Pool
+	// tag names the outbound pool; empty or ProxyPool is the legacy pool.
+	tag string
 }
 
 // SetPoolPolicy installs the process-wide gRPC pool health and rotation policy
@@ -337,8 +339,13 @@ func New() (*Client, error) {
 	return NewNamed(ProxyPool)
 }
 
+// String names the egress: TransportName for the legacy pool, and the tag for a
+// named outbound, so logs and UDP session keys tell outbounds apart.
 func (c *Client) String() string {
-	return TransportName
+	if c == nil || c.tag == "" || c.tag == ProxyPool {
+		return TransportName
+	}
+	return c.tag
 }
 
 func (c *Client) Close() error {

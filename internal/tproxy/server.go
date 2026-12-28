@@ -419,6 +419,15 @@ func (s *Server) lookupRoute(ip, name string) (transport.Transport, error) {
 	return router.GetRoute(ip)
 }
 
+// lookupPacketRoute is lookupRoute for the UDP read loop, which must not wait
+// for an outbound to connect.
+func (s *Server) lookupPacketRoute(ip, name string) (transport.Transport, error) {
+	if s.resolveRoute != nil {
+		return s.lookupRoute(ip, name)
+	}
+	return router.GetPacketRouteObserved(ip, name)
+}
+
 func (s *Server) isTCPListenerEndpoint(dst *net.TCPAddr) bool {
 	if dst == nil {
 		return false

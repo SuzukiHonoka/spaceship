@@ -41,13 +41,13 @@ const (
 	// syscalls on the control connection.
 	connBufferSize = 512 * 1024
 
-	// initialStreamWindow / initialConnWindow raise HTTP/2 flow-control above
+	// InitialStreamWindow / InitialConnWindow raise HTTP/2 flow-control above
 	// the 64KiB spec default so several in-flight payload chunks (up to the
 	// transport buffer) do not stall waiting for WINDOW_UPDATE on loopback
 	// or LAN links. In the pinned grpc-go version, setting either initial
 	// window also disables BDP estimation: these are static windows.
-	initialStreamWindow = 4 << 20  // 4 MiB
-	initialConnWindow   = 16 << 20 // 16 MiB
+	InitialStreamWindow = 4 << 20  // 4 MiB
+	InitialConnWindow   = 16 << 20 // 16 MiB
 
 	// keepaliveTime is how long a connection may receive nothing before it is
 	// pinged, to detect a peer that vanished without a FIN or RST (NAT
@@ -190,8 +190,8 @@ func DialOptions() []grpc.DialOption {
 		grpc.WithContextDialer(dialContext),
 		grpc.WithWriteBufferSize(connBufferSize),
 		grpc.WithReadBufferSize(connBufferSize),
-		grpc.WithStaticStreamWindowSize(initialStreamWindow),
-		grpc.WithStaticConnWindowSize(initialConnWindow),
+		grpc.WithStaticStreamWindowSize(InitialStreamWindow),
+		grpc.WithStaticConnWindowSize(InitialConnWindow),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(MaxMessageSize),
 			grpc.MaxCallSendMsgSize(MaxMessageSize),
@@ -232,8 +232,8 @@ func ServerOptions() []grpc.ServerOption {
 	return []grpc.ServerOption{
 		grpc.ReadBufferSize(connBufferSize),
 		grpc.WriteBufferSize(connBufferSize),
-		grpc.StaticStreamWindowSize(initialStreamWindow),
-		grpc.StaticConnWindowSize(initialConnWindow),
+		grpc.StaticStreamWindowSize(InitialStreamWindow),
+		grpc.StaticConnWindowSize(InitialConnWindow),
 		grpc.MaxRecvMsgSize(MaxMessageSize),
 		grpc.MaxSendMsgSize(MaxMessageSize),
 		grpc.MaxConcurrentStreams(MaxConcurrentStreams),

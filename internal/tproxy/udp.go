@@ -461,7 +461,7 @@ func (s *Server) resolveUDPRoute(
 	if !pinned && (s.resolveRoute != nil || router.IPNeedsSniff(ip)) {
 		name = sniff.QUICServerName(payload)
 	}
-	route, err := s.lookupRoute(ip, name)
+	route, err := s.lookupPacketRoute(ip, name)
 	if err != nil {
 		return nil, "", err
 	}

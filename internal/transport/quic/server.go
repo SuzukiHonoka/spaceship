@@ -37,7 +37,8 @@ const (
 	DefaultAuthTimeout = 10 * time.Second
 	// maxPreAuthStreams bounds the streams an unauthenticated connection may
 	// have waiting for their header, so a peer that only finished the TLS
-	// handshake cannot park a goroutine per allowed stream.
+	// handshake cannot park a goroutine per allowed stream. Later streams are
+	// accepted as those finish.
 	maxPreAuthStreams = 8
 )
 
@@ -217,12 +218,14 @@ func (s *Server) serveConn(ctx context.Context, conn *qgo.Conn) {
 		}
 		gated := !authed.Load()
 		if gated {
+			// Wait for a slot instead of refusing the stream: a valid client
+			// opens many sessions at once on a new connection, before its
+			// first header has been checked. A peer that never sends one
+			// stays at maxPreAuthStreams goroutines until AuthTimeout.
 			select {
 			case preAuth <- struct{}{}:
-			default:
-				str.CancelRead(streamCode(codes.ResourceExhausted))
-				str.CancelWrite(streamCode(codes.ResourceExhausted))
-				continue
+			case <-connCtx.Done():
+				return
 			}
 		}
 		streams.Add(1)

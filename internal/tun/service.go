@@ -57,6 +57,10 @@ type Service struct {
 	// New without racing gVisor packet goroutines started by CreateNIC.
 	hooksMu      sync.RWMutex
 	resolveRoute routeResolver
+	// resolvePacketRoute is resolveRoute for UDP. Packets are dispatched on a
+	// loop shared by every flow, so it must not wait for an outbound to
+	// connect. A custom resolver replaces both.
+	resolvePacketRoute routeResolver
 	// customRoute is set when a caller replaces the process-global router.
 	// A recovered hostname is then passed to that function. The default
 	// router matches CIDR rules against the IP and name rules against the
@@ -157,22 +161,23 @@ func newService(ctx context.Context, cfg Config, device openedDevice, linkErrors
 	// #nosec G118 -- cancel is retained by Service and invoked by Close.
 	serviceCtx, cancel := context.WithCancel(ctx)
 	s := &Service{
-		parentCtx:       ctx,
-		ctx:             serviceCtx,
-		cancel:          cancel,
-		cfg:             cfg,
-		device:          device,
-		resolveRoute:    router.GetRoute,
-		exchanger:       spaceshipDNS.NewRPCExchanger(),
-		linkErrors:      linkErrors,
-		flowSlots:       make(chan struct{}, cfg.MaxConnections),
-		dnsSlots:        make(chan struct{}, cfg.DNS.MaxInFlight),
-		udpSlots:        make(chan struct{}, min(cfg.MaxConnections, cfg.DNS.MaxInFlight)),
-		udpSessionSlots: make(chan struct{}, cfg.MaxUDPSessions),
-		udpFlows:        make(map[stack.TransportEndpointID]*udpSession),
-		udpLRU:          list.New(),
-		closeDone:       make(chan struct{}),
-		runDone:         make(chan struct{}),
+		parentCtx:          ctx,
+		ctx:                serviceCtx,
+		cancel:             cancel,
+		cfg:                cfg,
+		device:             device,
+		resolveRoute:       router.GetRoute,
+		resolvePacketRoute: router.GetPacketRoute,
+		exchanger:          spaceshipDNS.NewRPCExchanger(),
+		linkErrors:         linkErrors,
+		flowSlots:          make(chan struct{}, cfg.MaxConnections),
+		dnsSlots:           make(chan struct{}, cfg.DNS.MaxInFlight),
+		udpSlots:           make(chan struct{}, min(cfg.MaxConnections, cfg.DNS.MaxInFlight)),
+		udpSessionSlots:    make(chan struct{}, cfg.MaxUDPSessions),
+		udpFlows:           make(map[stack.TransportEndpointID]*udpSession),
+		udpLRU:             list.New(),
+		closeDone:          make(chan struct{}),
+		runDone:            make(chan struct{}),
 	}
 	s.udpNAT = newUDPNATManager(s)
 	if cfg.ResolveRoute != nil {

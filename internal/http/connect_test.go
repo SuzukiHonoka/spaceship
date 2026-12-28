@@ -488,8 +488,10 @@ func TestHandleConnect_No503AfterEstablished(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Origin accepts the connection and immediately sends TCP RST so the direct
-	// transport reports a mid-tunnel error after 200 Connection Established.
+	// Once the client has its 200, the origin resets the connection so the
+	// direct transport reports a mid-tunnel error. Resetting earlier can fail
+	// the proxy's own connect(2) on macOS, and a 503 is then the right answer.
+	established := make(chan struct{})
 	origin, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -499,6 +501,10 @@ func TestHandleConnect_No503AfterEstablished(t *testing.T) {
 		c, err := origin.Accept()
 		if err != nil {
 			return
+		}
+		select {
+		case <-established:
+		case <-time.After(5 * time.Second):
 		}
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetLinger(0)
@@ -542,6 +548,8 @@ func TestHandleConnect_No503AfterEstablished(t *testing.T) {
 	if resp.StatusCode != nethttp.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
+
+	close(established)
 
 	buf := make([]byte, 256)
 	n, _ := br.Read(buf)

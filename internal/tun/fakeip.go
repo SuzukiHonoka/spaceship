@@ -30,6 +30,8 @@ func (s *Service) staleFakeIP(addr netip.Addr) bool {
 // fakeDialHost is the host a recovered FakeIP domain is dialed as.
 // Tunnel egress receives the domain. Direct egress receives a real address
 // from the protected resolver, skipping any answer inside the pool's range.
+// With IPv6 disabled only IPv4 answers are asked for: direct sockets are then
+// IPv4-only and could not reach the others.
 func (s *Service) fakeDialHost(ctx context.Context, route transport.Transport, fake netip.Addr, domain string) (string, error) {
 	if route == nil {
 		return "", fmt.Errorf("tun: fake-ip %s has no route", fake)
@@ -37,13 +39,18 @@ func (s *Service) fakeDialHost(ctx context.Context, route transport.Transport, f
 	if route.String() != "direct" {
 		return domain, nil
 	}
-	ips, err := transport.OutboundResolver().LookupNetIP(ctx, "ip", domain)
+	network := "ip"
+	if transport.PreferIPv4() {
+		network = "ip4"
+	}
+	ips, err := transport.OutboundResolver().LookupNetIP(ctx, network, domain)
 	if err != nil {
 		return "", fmt.Errorf("tun: resolve %s for direct: %w", domain, err)
 	}
 	table := s.fakeTable()
 	for _, ip := range ips {
-		if ip.Unmap().IsUnspecified() {
+		ip = ip.Unmap()
+		if ip.IsUnspecified() {
 			continue
 		}
 		if table != nil && table.Contains(ip) {

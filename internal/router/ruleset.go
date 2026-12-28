@@ -31,6 +31,9 @@ const (
 	minRuleSetInterval        = 60 * time.Second
 	maxRuleSetInterval        = 7 * 24 * time.Hour
 	maxRuleSets               = 128
+	// cachedRuleSetRetry paces download attempts while a set is still served
+	// from its cache file.
+	cachedRuleSetRetry = 5 * time.Minute
 )
 
 // RuleSetSpec is one named source of match entries. Format is "text" or
@@ -63,6 +66,26 @@ type compiledRuleSet struct {
 	// pending is a tunnel download that could not run because its pool was
 	// not initialized yet. RefreshRuleSets tries it again once the pool exists.
 	pending bool
+	// cached is content read from cache_path because the download did not run
+	// or failed. Its age is unknown, so RefreshRuleSets keeps trying the
+	// origin, whatever the update interval.
+	cached bool
+}
+
+// due reports whether a refresh should fetch the set now.
+func (s *compiledRuleSet) due(now time.Time) bool {
+	if s == nil || s.spec.URL == "" {
+		return false
+	}
+	if s.pending {
+		// Interval 0 still retries it once the outbound pool exists.
+		return true
+	}
+	age := now.Sub(s.fetched)
+	if s.cached && age >= cachedRuleSetRetry {
+		return true
+	}
+	return s.spec.UpdateInterval > 0 && age >= s.spec.UpdateInterval
 }
 
 type bundleFile struct {
@@ -107,6 +130,18 @@ func RestoreCatalog(c *ruleCatalog) {
 // recompiles the current route program. A failed download keeps the previous
 // compiled set. An error from recompilation restores the previous catalog.
 func RefreshRuleSets(ctx context.Context) error {
+	return refreshRuleSets(ctx, func(set *compiledRuleSet, now time.Time) bool { return set.due(now) })
+}
+
+// LoadPendingRuleSets downloads only the sets that have no content yet. Startup
+// calls it once the outbound pools exist and waits for it; a set served from
+// its cache file is left to RunRuleSetRefresh, so an unreachable server does
+// not delay a client that has a usable copy.
+func LoadPendingRuleSets(ctx context.Context) error {
+	return refreshRuleSets(ctx, func(set *compiledRuleSet, _ time.Time) bool { return set != nil && set.pending })
+}
+
+func refreshRuleSets(ctx context.Context, due func(*compiledRuleSet, time.Time) bool) error {
 	cur := catalog.Load()
 	if cur == nil || len(cur.sets) == 0 {
 		return nil
@@ -116,15 +151,10 @@ func RefreshRuleSets(ctx context.Context) error {
 		next[name] = set
 	}
 	now := time.Now()
-	changed := false
+	changed, checked := false, false
 	var joined error
 	for name, set := range cur.sets {
-		if set == nil || set.spec.URL == "" {
-			continue
-		}
-		// A pending set has not been fetched yet. Interval 0 still retries it
-		// once the outbound pool exists.
-		if !set.pending && (set.spec.UpdateInterval <= 0 || now.Sub(set.fetched) < set.spec.UpdateInterval) {
+		if !due(set, now) {
 			continue
 		}
 		loaded, err := loadRuleSet(ctx, set.spec)
@@ -132,11 +162,20 @@ func RefreshRuleSets(ctx context.Context) error {
 			joined = errors.Join(joined, fmt.Errorf("rule set %q: %w", name, err))
 			continue
 		}
+		if loaded.cached && !set.pending {
+			// The origin is still unreachable. Keep the running copy, which is
+			// at least as new as the cache file, and try again later.
+			kept := *set
+			kept.fetched, kept.cached = now, true
+			next[name] = &kept
+			checked = true
+			continue
+		}
 		loaded.fetched = now
 		next[name] = loaded
 		changed = true
 	}
-	if !changed {
+	if !changed && !checked {
 		return joined
 	}
 	routesMu.Lock()
@@ -145,7 +184,7 @@ func RefreshRuleSets(ctx context.Context) error {
 		return joined
 	}
 	catalog.Store(&ruleCatalog{sets: next})
-	if routeProgram == nil {
+	if routeProgram == nil || !changed {
 		return joined
 	}
 	prepared, err := prepareRoutes(routeProgram)
@@ -231,7 +270,10 @@ func buildCatalog(ctx context.Context, specs []RuleSetSpec) (*ruleCatalog, error
 		if err != nil {
 			return nil, fmt.Errorf("rule set %q: %w", spec.Name, err)
 		}
-		loaded.fetched = time.Now()
+		if !loaded.cached {
+			// A cached copy keeps the zero time, so the first refresh fetches it.
+			loaded.fetched = time.Now()
+		}
 		sets[spec.Name] = loaded
 	}
 	return &ruleCatalog{sets: sets}, nil
@@ -274,6 +316,7 @@ func loadRuleSet(ctx context.Context, spec RuleSetSpec) (*compiledRuleSet, error
 			return nil, err
 		}
 	}
+	parsed.cached = fromCache
 	return parsed, nil
 }
 

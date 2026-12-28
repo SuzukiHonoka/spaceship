@@ -74,6 +74,10 @@ func (s *Server) serveDemux(ln net.Listener) error {
 		// them after a minute of quiet.
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams: int(rpc.MaxConcurrentStreams),
+			// net/http defaults to 1 MiB for both, which would cap uploads
+			// far below the native gRPC listener on a long path.
+			MaxReceiveBufferPerStream:     rpc.InitialStreamWindow,
+			MaxReceiveBufferPerConnection: rpc.InitialConnWindow,
 		},
 		ReadHeaderTimeout: s.fallback.HandshakeTimeout(),
 	}

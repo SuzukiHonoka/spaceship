@@ -172,11 +172,13 @@ func (e Egress) GetTransport() (transport.Transport, error) {
 	case EgressBlock:
 		return nil, transport.ErrBlocked
 	default:
-		return dialNamed(e)
+		return dialNamed(context.Background(), e)
 	}
 }
 
-func dialNamed(egress Egress) (transport.Transport, error) {
+// dialNamed checks out the pool egress names and waits until it is ready.
+// Ending ctx stops the wait and is not counted as a failure of the outbound.
+func dialNamed(ctx context.Context, egress Egress) (transport.Transport, error) {
 	name := string(egress)
 	leaf, failoverGroup, failoverMember, isGroup, err := groupTarget(name)
 	if err != nil {
@@ -186,7 +188,10 @@ func dialNamed(egress Egress) (transport.Transport, error) {
 	if isGroup {
 		target = leaf
 	}
-	client, err := dialReady(target)
+	client, err := dialReady(ctx, target)
+	if err != nil && ctx.Err() != nil {
+		return nil, err
+	}
 	if err != nil && failoverGroup != "" {
 		// Count the failure on the innermost failover group. One extra dial
 		// covers a threshold of 1, so a dead primary still completes.
@@ -197,7 +202,7 @@ func dialNamed(egress Egress) (transport.Transport, error) {
 				return nil, rerr
 			}
 			if retry != target {
-				return dialReady(retry)
+				return dialReady(ctx, retry)
 			}
 		}
 		return nil, err
@@ -210,12 +215,12 @@ func dialNamed(egress Egress) (transport.Transport, error) {
 
 // dialReady checks a pool out and waits until the transport is ready. A
 // refused server is an error the failover group can count.
-func dialReady(tag string) (transport.Transport, error) {
+func dialReady(ctx context.Context, tag string) (transport.Transport, error) {
 	client, err := rpcClient.NewNamed(tag)
 	if err != nil {
 		return nil, err
 	}
-	if err := rpcClient.EnsureReady(client); err != nil {
+	if err := rpcClient.EnsureReadyContext(ctx, client); err != nil {
 		_ = client.Close()
 		return nil, err
 	}

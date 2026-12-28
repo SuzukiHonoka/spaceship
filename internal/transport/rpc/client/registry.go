@@ -101,13 +101,13 @@ func NewNamed(tag string) (*Client, error) {
 		return nil, fmt.Errorf("connection pool %q is not initialized", tag)
 	}
 	if pool.quic != nil {
-		return &Client{ProxyClient: pool.quic, DoneFunc: noopDone, quic: pool.quic}, nil
+		return &Client{ProxyClient: pool.quic, DoneFunc: noopDone, quic: pool.quic, tag: tag}, nil
 	}
 	conn, done, err := pool.queue.GetConn()
 	if err != nil {
 		return nil, err
 	}
-	return &Client{ProxyClient: conn.proxyClient(), DoneFunc: done, wrapper: conn}, nil
+	return &Client{ProxyClient: conn.proxyClient(), DoneFunc: done, wrapper: conn, tag: tag}, nil
 }
 
 // EnsureReady reports whether a checked-out client can carry an RPC. A dead

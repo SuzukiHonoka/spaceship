@@ -141,7 +141,7 @@ func (s *Service) handleFakeIPUDP(id stack.TransportEndpointID, pkt *stack.Packe
 	if custom {
 		route, err = s.routeUDP(domain)
 	} else {
-		route, err = router.GetRoute(domain)
+		route, err = router.GetPacketRoute(domain)
 	}
 	if err != nil {
 		return false
@@ -176,7 +176,7 @@ func (s *Service) resolveUDPRoute(
 		err   error
 	)
 	if name != "" && !custom {
-		route, err = router.GetRouteObserved(ip, name)
+		route, err = router.GetPacketRouteObserved(ip, name)
 	} else if name != "" {
 		route, err = s.routeUDP(name)
 	} else {
@@ -482,6 +482,13 @@ func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.Transpo
 			return herr
 		}
 		dialTarget = net.JoinHostPort(host, strconv.Itoa(int(destination.Port())))
+		// The real address need not share the virtual one's family.
+		if real, perr := netip.ParseAddr(host); perr == nil {
+			network = "udp4"
+			if real.Is6() {
+				network = "udp6"
+			}
+		}
 	} else {
 		router.NoteFlowRoute(flow, destination.Addr().String(), "", route.String())
 	}
@@ -545,6 +552,9 @@ func (s *Service) proxyUDP(session *udpSession, tun udpTUNSide, id stack.Transpo
 func (s *Service) routeUDP(ip string) (transport.Transport, error) {
 	s.hooksMu.RLock()
 	fn := s.resolveRoute
+	if packet := s.resolvePacketRoute; packet != nil && !s.customRoute {
+		fn = packet
+	}
 	s.hooksMu.RUnlock()
 	if fn == nil {
 		return nil, errors.New("tun: no route resolver")

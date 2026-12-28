@@ -555,7 +555,7 @@ func newUDPRelayWithListener(
 		associationLimiter: associationLimiter,
 		natLimiter:         natLimiter,
 		associationHeld:    true,
-		getRoute:           router.GetRoute,
+		getRoute:           router.GetPacketRoute,
 	}, nil
 }
 
@@ -720,7 +720,7 @@ func (r *UDPRelay) getOrCreateNAT(targetAddr string, clientAddr net.Addr) (*natE
 
 		getRoute := r.getRoute
 		if getRoute == nil {
-			getRoute = router.GetRoute
+			getRoute = router.GetPacketRoute
 		}
 		route, err := getRoute(host)
 		if err != nil {

@@ -698,34 +698,64 @@ func TestConfigValidationAndClamps(t *testing.T) {
 	}
 }
 
+// TestServerBoundsUnauthenticatedStreams fills every pre-authentication slot
+// with partial headers. A further stream must wait, even with a valid header,
+// and must be served once a slot frees up.
 func TestServerBoundsUnauthenticatedStreams(t *testing.T) {
 	env := startEnv(t, func(c *ServerConfig) { c.AuthTimeout = 5 * time.Second }, nil)
 	conn := rawConn(t, env)
-	const opened = maxPreAuthStreams + 4
-	results := make(chan error, opened)
-	for range opened {
+	header := appendStreamHeader(nil, opProxy, uuid.MustParse(testUser))
+	open := func(b []byte) *qgo.Stream {
+		t.Helper()
 		str, err := conn.OpenStreamSync(ctxT(t))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := str.Write([]byte{wireVersion}); err != nil { // a partial header
+		if _, err := str.Write(b); err != nil {
 			t.Fatal(err)
 		}
-		go func() {
-			_ = str.SetReadDeadline(time.Now().Add(2 * time.Second))
-			_, err := str.Read(make([]byte, 1))
-			results <- err
-		}()
+		return str
 	}
-	refused := 0
-	for range opened {
-		var se *qgo.StreamError
-		if err := <-results; errors.As(err, &se) && se.ErrorCode == streamCode(codes.ResourceExhausted) {
-			refused++
+	var parked []*qgo.Stream
+	for range maxPreAuthStreams {
+		parked = append(parked, open(header[:1]))
+	}
+	time.Sleep(100 * time.Millisecond) // let the server accept them all
+	extra := open(header)
+	time.Sleep(200 * time.Millisecond)
+	if n := env.h.calls.Load(); n != 0 {
+		t.Fatalf("%d handlers ran while every slot was taken", n)
+	}
+	if _, err := parked[0].Write(header[1:]); err != nil {
+		t.Fatal(err)
+	}
+	_ = extra.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := extra.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("the waiting stream was not served: %v", err)
+	}
+}
+
+// TestBurstOnFreshConnectionIsServed opens many sessions at once before the
+// connection's first header has been checked.
+func TestBurstOnFreshConnectionIsServed(t *testing.T) {
+	for range 25 {
+		env := startEnv(t, nil, nil)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 64 {
+			wg.Go(func() {
+				<-start
+				if _, err := env.pool.DnsExchange(ctxT(t), &proxy.DnsExchangeRequest{WireQuery: []byte("q")}); err != nil {
+					t.Errorf("session refused: %v", err)
+				}
+			})
 		}
-	}
-	if refused != opened-maxPreAuthStreams {
-		t.Fatalf("refused %d streams, want %d", refused, opened-maxPreAuthStreams)
+		close(start)
+		wg.Wait()
+		env.stop()
+		if t.Failed() {
+			return
+		}
 	}
 }
 

@@ -212,7 +212,7 @@ func (r *UDPRelay) tryHandlePacketEIM(header *UDPHeader, payload []byte, clientA
 
 	getRoute := r.getRoute
 	if getRoute == nil {
-		getRoute = router.GetRoute
+		getRoute = router.GetPacketRoute
 	}
 	route, err := getRoute(host)
 	if err != nil {

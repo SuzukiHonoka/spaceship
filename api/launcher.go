@@ -433,8 +433,8 @@ func (l *Launcher) launchClient(ctx context.Context, cfg *config.MixedConfig) er
 // finishRuleSetDownloads retries tunnel-backed sets that Apply could not
 // fetch. A set that still has no bytes must not be served.
 func finishRuleSetDownloads(ctx context.Context) error {
-	if err := router.RefreshRuleSets(ctx); err != nil {
-		log.Printf("rule set refresh: %v", err)
+	if err := router.LoadPendingRuleSets(ctx); err != nil {
+		log.Printf("rule set download: %v", err)
 	}
 	if router.RuleSetsPending() {
 		return errors.New("rule set download failed and no cache is available")
