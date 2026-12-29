@@ -11,8 +11,8 @@ import (
 
 type readyTestController struct {
 	*fakeController
-	readyRes      api.ReadinessResult
-	gotOutbound   string
+	readyRes    api.ReadinessResult
+	gotOutbound string
 }
 
 func (c *readyTestController) CheckReady(_ context.Context, outbound string) api.ReadinessResult {

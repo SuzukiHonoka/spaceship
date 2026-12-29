@@ -201,7 +201,9 @@ func (l *Launcher) launchServer(ctx context.Context, cfg *config.MixedConfig) er
 	}
 
 	var (
-		qs     interface{ Serve(context.Context, net.PacketConn) error }
+		qs interface {
+			Serve(context.Context, net.PacketConn) error
+		}
 		quicPC net.PacketConn
 	)
 	if q := cfg.Server.QUIC; q != nil && q.Enabled {
