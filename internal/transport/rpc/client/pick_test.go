@@ -75,6 +75,54 @@ func TestPicker(t *testing.T) {
 	}
 }
 
+func TestPickerAvoidsSuspectedConnections(t *testing.T) {
+	const limit = 10
+	type c struct {
+		state   connectivity.State
+		load    uint32
+		strikes int32
+	}
+	for _, tc := range []struct {
+		name  string
+		conns []c
+		want  int
+	}{
+		{
+			name:  "healthy beats an emptier suspected connection",
+			conns: []c{{connectivity.Ready, 0, 1}, {connectivity.Ready, 5, 0}},
+			want:  1,
+		},
+		{
+			name:  "suspected with capacity beats a full healthy connection",
+			conns: []c{{connectivity.Ready, limit, 0}, {connectivity.Ready, 2, 1}},
+			want:  1,
+		},
+		{
+			name:  "least-loaded when all are suspected",
+			conns: []c{{connectivity.Ready, 3, 2}, {connectivity.Ready, 1, 1}},
+			want:  1,
+		},
+		{
+			name:  "suspected beats transient failure",
+			conns: []c{{connectivity.TransientFailure, 0, 0}, {connectivity.Ready, 4, 2}},
+			want:  1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wrappers := make([]*ConnWrapper, len(tc.conns))
+			p := picker{limit: limit}
+			for i, conn := range tc.conns {
+				wrappers[i] = &ConnWrapper{ID: i + 1}
+				wrappers[i].degradedStrikes.Store(conn.strikes)
+				p.consider(wrappers[i], conn.state, conn.load)
+			}
+			if got := p.choice(); got != wrappers[tc.want] {
+				t.Fatalf("picked %v, want %v", describe(got), describe(wrappers[tc.want]))
+			}
+		})
+	}
+}
+
 func describe(w *ConnWrapper) any {
 	if w == nil {
 		return "none"
