@@ -59,7 +59,7 @@ jobs:
         run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: latest
 
